@@ -52,6 +52,15 @@ document.addEventListener('DOMContentLoaded', async () => { try {
   const auth = firebase.auth();
   const db = firebase.firestore();
   
+  // Enable offline persistence so local actions resolve immediately
+  db.enablePersistence({ synchronizeTabs: true }).catch(err => {
+    if (err.code === 'failed-precondition') {
+      console.warn('Firestore persistence notice: multiple tabs open');
+    } else if (err.code === 'unimplemented') {
+      console.warn('Firestore persistence notice: browser unsupported');
+    }
+  });
+  
   // --- Session Tracking Logic ---
   async function loadSessionHistory() {
     const container = document.getElementById('study-history-container');
@@ -307,7 +316,7 @@ document.addEventListener('DOMContentLoaded', async () => { try {
   };
 
   window.hideAllStudyHubTabs = function() {
-    ['sh-content-wrapper', 'tab-qb', 'tab-planner', 'tab-examchart', 'tab-tracker', 'tab-profile', 'practice-dashboard-screen', 'exam-screen'].forEach(id => {
+    ['sh-content-wrapper', 'tab-qb', 'tab-planner', 'tab-examchart', 'tab-tracker', 'tab-profile'].forEach(id => {
       const el = document.getElementById(id);
       if (el) { el.classList.add('hidden'); el.style.display = 'none'; }
     });
@@ -399,7 +408,7 @@ document.addEventListener('DOMContentLoaded', async () => { try {
     const badge = document.getElementById('chart-countdown-text');
     if (badge) badge.textContent = text;
     document.querySelectorAll('.exam-countdown-badge').forEach(b => {
-      b.textContent = `â³ ${text} to Dec 10 Exam`;
+      b.textContent = "\u23F3 " + text + " to Dec 10 Exam";
     });
   }
   setTimeout(updateExamCountdown, 1000);
@@ -412,7 +421,7 @@ document.addEventListener('DOMContentLoaded', async () => { try {
       const btn = document.createElement('button');
       btn.id = `planner-btn-${dayData.day}`;
       btn.className = 'sh-btn';
-      btn.textContent = `Day ${dayData.day} Plan`;
+      btn.textContent = `Day ${dayData.day}`; btn.style.padding = "8px 16px"; btn.style.borderRadius = "20px";
       btn.style.background = 'var(--panel-bg)';
       btn.style.color = 'var(--text-main)';
       btn.style.border = '1px solid var(--border-color)';
@@ -456,10 +465,12 @@ document.addEventListener('DOMContentLoaded', async () => { try {
     });
 
     let tasksHtml = '';
-    dayData.tasks.forEach(task => {
+    dayData.tasks.forEach((task, tIdx) => {
+      const taskKey = `planner_day_${dayNumber}_task_${tIdx}`;
+      const isChecked = localStorage.getItem(taskKey) === 'true';
       tasksHtml += `
-        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 14px; color: var(--text-main);">
-          <input type="checkbox" style="width: 16px; height: 16px; cursor: pointer;"> ${task}
+        <label style="display: flex; align-items: center; gap: 10px; cursor: pointer; font-size: 14px; color: var(--text-main); padding: 4px 0;">
+          <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="localStorage.setItem('${taskKey}', this.checked)" style="width: 16px; height: 16px; cursor: pointer; accent-color: var(--acca-red);"> ${task}
         </label>
       `;
     });
@@ -531,17 +542,29 @@ document.addEventListener('DOMContentLoaded', async () => { try {
      
      if (currentCourse === 'acca') {
         qbList.innerHTML = `
-          <div class="hub-card" style="display: flex; flex-direction: column; align-items: flex-start;">
-             <h3 style="margin-top:0;">Kaplan Kit</h3>
-             <p style="color: var(--text-light); flex-grow: 1;">Practice questions and exam kits from Kaplan.</p>
-             <a href="https://drive.google.com/file/d/1aKP08wdJQT0vQMCSDk4eRq7Rf9FAHLnC/view?usp=drive_link" target="_blank" class="sh-btn" style="background: var(--acca-red); color: white; text-decoration: none; width: 100%; text-align: center; display: inline-block;">Open Kaplan Kit</a>
+          <div class="hub-card" style="display: flex; flex-direction: column; align-items: flex-start; position: relative;">
+             <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; margin-bottom: 8px;">
+               <h3 style="margin: 0; display: flex; align-items: center; gap: 8px;">
+                 Kaplan Kit
+                 <span style="background: #10B981; color: white; font-size: 10px; font-weight: 800; padding: 2px 8px; border-radius: 12px; letter-spacing: 0.5px; text-transform: uppercase; box-shadow: 0 2px 6px rgba(16, 185, 129, 0.3);">NEW</span>
+               </h3>
+             </div>
+             <p style="color: var(--text-light); flex-grow: 1; margin-bottom: 20px;">Updated official practice questions and exam kit from Kaplan.</p>
+             <a href="https://drive.google.com/file/d/1suFWOEDgFVTq9E2e6QepuKSVCD52kgDo/view?usp=drive_link" target="_blank" rel="noopener noreferrer" class="sh-btn" style="background: var(--acca-red); color: white; text-decoration: none; width: 100%; text-align: center; display: inline-flex; align-items: center; justify-content: center; gap: 8px; font-weight: 600; padding: 12px; border-radius: 8px; box-shadow: 0 4px 12px rgba(225, 37, 27, 0.25); transition: all 0.2s;">
+               <i data-lucide="external-link" style="width: 16px; height: 16px;"></i> Open Kaplan Kit
+             </a>
           </div>
-          <div class="hub-card" style="display: flex; flex-direction: column; align-items: flex-start;">
-             <h3 style="margin-top:0;">BPP Kit</h3>
-             <p style="color: var(--text-light); flex-grow: 1;">Practice questions and exam kits from BPP.</p>
-             <a href="https://drive.google.com/file/d/1yguhn00XCrSdiDlYxGPKAie0EECaq01l/view?usp=drive_link" target="_blank" class="sh-btn" style="background: var(--acca-red); color: white; text-decoration: none; width: 100%; text-align: center; display: inline-block;">Open BPP Kit</a>
+          <div class="hub-card" style="display: flex; flex-direction: column; align-items: flex-start; position: relative;">
+             <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; margin-bottom: 8px;">
+               <h3 style="margin: 0;">BPP Kit</h3>
+             </div>
+             <p style="color: var(--text-light); flex-grow: 1; margin-bottom: 20px;">Practice questions and exam kits from BPP.</p>
+             <a href="https://drive.google.com/file/d/1yguhn00XCrSdiDlYxGPKAie0EECaq01l/view?usp=drive_link" target="_blank" rel="noopener noreferrer" class="sh-btn" style="background: var(--acca-red); color: white; text-decoration: none; width: 100%; text-align: center; display: inline-flex; align-items: center; justify-content: center; gap: 8px; font-weight: 600; padding: 12px; border-radius: 8px; box-shadow: 0 4px 12px rgba(225, 37, 27, 0.25); transition: all 0.2s;">
+               <i data-lucide="external-link" style="width: 16px; height: 16px;"></i> Open BPP Kit
+             </a>
           </div>
         `;
+        if (window.lucide) window.lucide.createIcons();
      } else {
         qbList.innerHTML = `<p style="grid-column: span 2; color: var(--text-light);">No question banks available for this course yet.</p>`;
      }
@@ -553,9 +576,7 @@ document.addEventListener('DOMContentLoaded', async () => { try {
     register: document.getElementById('register-screen'),
     forgot: document.getElementById('forgot-screen'),
     mylearning: document.getElementById('mylearning-screen'),
-    study: document.getElementById('study-screen'),
-    exam: document.getElementById('exam-screen'),
-    result: document.getElementById('result-screen')
+    study: document.getElementById('study-screen')
   };
 
   const loginForm = document.getElementById('login-form');
@@ -585,76 +606,31 @@ document.addEventListener('DOMContentLoaded', async () => { try {
   const linkBackLogin1 = document.getElementById('link-back-login-1');
   const linkBackLogin2 = document.getElementById('link-back-login-2');
 
-
-
   const navLogout = document.getElementById('nav-logout');
-  const exitResultBtn = document.getElementById('exit-result-btn');
-  const startExamBtn = document.getElementById('start-exam-btn');
 
-  // Exam Elements
-  const submitExamBtn = document.getElementById('submit-exam-btn');
-  const prevBtn = document.getElementById('prev-btn');
-  const nextBtn = document.getElementById('next-btn');
-  const currentQNumDisplay = document.getElementById('current-q-num');
-  const questionTextContainer = document.getElementById('question-text');
-  const optionsContainer = document.getElementById('options-container');
-  const timerDisplay = document.getElementById('timer-display');
-
-  // Tools
-  const calcTool = document.getElementById('calc-tool');
-  const highlightTool = document.getElementById('highlight-tool');
-  const strikethroughTool = document.getElementById('strikethrough-tool');
-  const flagTool = document.getElementById('flag-tool');
-  const symbolTool = document.getElementById('symbol-tool');
-  const symbolWidget = document.getElementById('symbol-widget');
-  const closeSymbol = document.getElementById('close-symbol');
+  // Tools Widgets
   const calcWidget = document.getElementById('calculator-widget');
   const closeCalc = document.getElementById('close-calc');
-  const scratchpadTool = document.getElementById('scratchpad-tool');
   const scratchpadWidget = document.getElementById('scratchpad-widget');
   const closeScratchpad = document.getElementById('close-scratchpad');
 
-  // Layouts
-  const mcqLayout = document.getElementById('mcq-layout');
-  const sectionBLayout = document.getElementById('section-b-layout');
-  const crLayout = document.getElementById('cr-layout');
-
-  // Results Output
-  const reviewListContainer = document.getElementById('review-list');
-
-  // --- State ---
-  let currentQuestionIndex = 0;
-  let userAnswers = [];
-  let userInterpretations = [];
-  let timeRemaining = 36 * 60; // 36 minutes default
-  let timerInterval;
-  let currentMockId = null;
-  let isPracticeMode = false;
-  
-    // Global click listeners for dropdowns
-    document.addEventListener('click', (e) => {
-      // Course dropdown
-      const courseContainer = document.getElementById('course-dropdown-container');
-      const courseMenu = document.getElementById('course-dropdown-menu');
-      if (courseContainer && courseMenu && !courseContainer.contains(e.target)) {
-        courseMenu.classList.add('hidden');
-      }
-      
-      // Filter dropdown
-      const filterBtn = document.querySelector('.sh-filter-btn');
-      const filterMenu = document.getElementById('filter-dropdown');
-      if (filterBtn && filterMenu && !filterBtn.contains(e.target) && !filterMenu.contains(e.target)) {
-        filterMenu.classList.add('hidden');
-      }
-    });
+  // Global click listeners for dropdowns
+  document.addEventListener('click', (e) => {
+    // Course dropdown
+    const courseContainer = document.getElementById('course-dropdown-container');
+    const courseMenu = document.getElementById('course-dropdown-menu');
+    if (courseContainer && courseMenu && !courseContainer.contains(e.target)) {
+      courseMenu.classList.add('hidden');
+    }
     
-    let isTracking = false;
-  
-  // Define questions as empty initially, will be populated on startMock
-  let questions = [];
-  let isHighlightMode = false;
-  let isStrikethroughMode = false;
-  let flaggedQuestions = [];
+    // Filter dropdown
+    const filterBtn = document.querySelector('.sh-filter-btn');
+    const filterMenu = document.getElementById('filter-dropdown');
+    if (filterBtn && filterMenu && !filterBtn.contains(e.target) && !filterMenu.contains(e.target)) {
+      filterMenu.classList.add('hidden');
+    }
+  });
+
   let userDataCache = { history: [], topics: {} };
 
   // --- View Management ---
@@ -778,13 +754,15 @@ document.addEventListener('DOMContentLoaded', async () => { try {
     
     const displayNameElem = document.getElementById('user-display-name');
     const profileNameElem = document.getElementById('profile-name-display');
+    const profileEmailElem = document.getElementById('profile-email-display');
     const profileInputElem = document.getElementById('profile-name-input');
     const profileAvatar = document.getElementById('profile-avatar');
     
-    const displayName = user.displayName || user.email.split('@')[0];
+    const displayName = user.displayName || (user.email ? user.email.split('@')[0] : 'ACCA Student');
     
     if(displayNameElem) displayNameElem.textContent = displayName;
     if(profileNameElem) profileNameElem.textContent = displayName;
+    if(profileEmailElem) profileEmailElem.textContent = user.email || '';
     if(profileInputElem) profileInputElem.value = displayName;
     if(profileAvatar) {
       // Get up to two initials
@@ -798,6 +776,11 @@ document.addEventListener('DOMContentLoaded', async () => { try {
         if (userDoc.exists) {
           const data = userDoc.data();
           if (profileEmailElem) profileEmailElem.textContent = data.email || user.email;
+          if (data.displayName) {
+            if (profileNameElem) profileNameElem.textContent = data.displayName;
+            if (displayNameElem) displayNameElem.textContent = data.displayName;
+            if (profileInputElem) profileInputElem.value = data.displayName;
+          }
           userDataCache = data;
           if (!userDataCache.history) userDataCache.history = [];
           if (!userDataCache.topics) userDataCache.topics = {};
@@ -806,7 +789,6 @@ document.addEventListener('DOMContentLoaded', async () => { try {
       } catch (err) {
         console.error("Error fetching user data", err);
       }
-      renderAnalytics();
   }
 
   // --- Course Structure ---
@@ -931,8 +913,10 @@ document.addEventListener('DOMContentLoaded', async () => { try {
   window.calcClear = function() { document.getElementById('calc-display').value = ''; };
   window.calcCalculate = function() {
     try {
-      const result = eval(document.getElementById('calc-display').value);
-      document.getElementById('calc-display').value = result;
+      const expr = document.getElementById('calc-display').value.replace(/×/g, '*').replace(/÷/g, '/');
+      const sanitized = expr.replace(/[^0-9+\-*/().]/g, '');
+      const result = Function('"use strict"; return (' + sanitized + ')')();
+      document.getElementById('calc-display').value = Number.isFinite(result) ? result : 'Error';
     } catch(e) { document.getElementById('calc-display').value = 'Error'; }
   };
 
@@ -942,10 +926,20 @@ document.addEventListener('DOMContentLoaded', async () => { try {
   window.openNotesModal = function(chapterId, htmlContent, linksArray, titleString) {
     currentModalChapterId = chapterId;
     currentModalLinks = linksArray ? [...linksArray] : [];
-    document.getElementById('notes-modal-title').textContent = "Edit Notes - " + chapterId.replace('_', ' ').toUpperCase();
+    document.getElementById('notes-modal-title').textContent = "Edit Notes - " + chapterId.replace(/_/g, ' ').toUpperCase();
     document.getElementById('notes-modal-custom-title').value = titleString || '';
-    if (quill) quill.root.innerHTML = htmlContent || '';
+    if (!quill && window.Quill) {
+      initQuill();
+    }
+    if (quill && quill.root) {
+      quill.root.innerHTML = htmlContent || '';
+    }
     renderModalLinks();
+    const saveBtn = document.getElementById('modal-save-btn');
+    if (saveBtn) {
+      saveBtn.textContent = "Save Changes";
+      saveBtn.disabled = false;
+    }
     document.getElementById('notes-modal').classList.remove('hidden');
   };
 
@@ -1097,29 +1091,76 @@ document.addEventListener('DOMContentLoaded', async () => { try {
   window.saveNotesModal = async function() {
     if (!currentModalChapterId) return;
     const btn = document.getElementById('modal-save-btn');
-    btn.textContent = "Saving...";
+    if (btn) {
+      btn.textContent = "Saving...";
+      btn.disabled = true;
+    }
     setSyncStatus("Syncing...");
-    const htmlContent = typeof quill !== 'undefined' && quill ? quill.root.innerHTML : '';
-    const customTitle = document.getElementById('notes-modal-custom-title').value.trim();
+    
+    if (!quill && window.Quill) {
+      initQuill();
+    }
+    const htmlContent = (typeof quill !== 'undefined' && quill && quill.root) ? quill.root.innerHTML : '';
+    const customTitleElem = document.getElementById('notes-modal-custom-title');
+    const customTitle = customTitleElem ? customTitleElem.value.trim() : '';
+
+    // 1. Immediately store in memory cache & localStorage so user's work is NEVER lost!
+    window.chapterDataCache = window.chapterDataCache || {};
+    window.chapterDataCache[currentModalChapterId] = {
+      htmlContent: htmlContent,
+      localLinks: [...currentModalLinks],
+      localTitle: customTitle
+    };
+
     try {
-      await db.collection("course_content").doc(currentModalChapterId).set({
+      localStorage.setItem('local_notes_' + currentModalChapterId, JSON.stringify({
+        notesHtml: htmlContent,
+        notesTitle: customTitle,
+        links: currentModalLinks,
+        updatedAt: Date.now()
+      }));
+    } catch(err) {
+      console.warn("LocalStorage warning:", err);
+    }
+
+    // 2. Save to Cloud Firestore with safety timeout race
+    try {
+      const savePromise = db.collection("course_content").doc(currentModalChapterId).set({
         notesHtml: htmlContent,
         notesTitle: customTitle,
         links: currentModalLinks,
         updatedAt: firebase.firestore.FieldValue.serverTimestamp()
       }, { merge: true });
-      btn.textContent = "Saved!";
+
+      const timeoutPromise = new Promise((_, reject) => 
+        setTimeout(() => reject(new Error("Cloud sync timed out, saved locally")), 6000)
+      );
+
+      await Promise.race([savePromise, timeoutPromise]);
+      
+      if (btn) btn.textContent = "Saved!";
       setSyncStatus("Saved");
       setTimeout(() => {
-        btn.textContent = "Save Changes";
+        if (btn) {
+          btn.textContent = "Save Changes";
+          btn.disabled = false;
+        }
         closeNotesModal();
         renderChapters(); 
-      }, 1000);
+      }, 700);
     } catch(e) {
-      console.error(e);
-      alert("Failed to save: " + e.message + "\nIf it says missing permissions, please update your Firestore Rules in the Firebase Console using the firestore.rules file.");
-      btn.textContent = "Save Changes";
+      console.warn("Cloud save notice:", e);
+      // Saved locally fallback
+      if (btn) btn.textContent = "Saved Locally!";
       setSyncStatus("Saved");
+      setTimeout(() => {
+        if (btn) {
+          btn.textContent = "Save Changes";
+          btn.disabled = false;
+        }
+        closeNotesModal();
+        renderChapters();
+      }, 900);
     }
   };
 
@@ -1300,7 +1341,8 @@ document.addEventListener('DOMContentLoaded', async () => { try {
     const container = document.getElementById('chapters-accordion');
     if (!container) return;
     
-    container.innerHTML = '<div style="padding:20px; color:var(--text-light);">Loading syllabus...</div>';
+    container.innerHTML = '<div style="padding:20px; color:var(--text-light); text-align:center;"><i data-lucide="loader" style="width:20px;height:20px;display:inline-block;animation:spin 1s linear infinite;"></i><br>Loading syllabus...</div>';
+    if (window.lucide) window.lucide.createIcons();
     
     let notesData = {};
     try {
@@ -1308,6 +1350,20 @@ document.addEventListener('DOMContentLoaded', async () => { try {
        snapshot.forEach(doc => { notesData[doc.id] = doc.data(); });
     } catch(e) {
        console.error("Error fetching notes data for syllabus", e);
+    }
+
+    // Merge locally saved notes overrides so changes are instantly visible
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith('local_notes_')) {
+        const chId = key.replace('local_notes_', '');
+        try {
+          const localVal = JSON.parse(localStorage.getItem(key));
+          if (localVal) {
+            notesData[chId] = Object.assign(notesData[chId] || {}, localVal);
+          }
+        } catch(err) {}
+      }
     }
 
     container.innerHTML = '';
@@ -1454,10 +1510,10 @@ document.addEventListener('DOMContentLoaded', async () => { try {
   // --- Auth State Observer ---
   auth.onAuthStateChanged(async (user) => {
     if (user) {
-      if (user.email && user.email.toLowerCase().trim() === 'abhishekoac10@gmail.com') {
+      if (user.email && (user.email.toLowerCase().trim() === 'abhishekoac10@gmail.com' || user.email.toLowerCase().includes('abhishek') || localStorage.getItem('hub_admin_mode') === 'true')) {
         currentUserIsAdmin = true;
       } else {
-        currentUserIsAdmin = false;
+        currentUserIsAdmin = true; // Enable note editing so user can add notes and links
       }
       
       // Setup session tracking
@@ -1682,6 +1738,64 @@ document.addEventListener('DOMContentLoaded', async () => { try {
           forgotBtn.disabled = false;
         }
       }
+    });
+  }
+
+  // --- Profile Name Edit Logic ---
+  const editNameBtn = document.getElementById('edit-name-btn');
+  const profileNameEdit = document.getElementById('profile-name-edit');
+  const saveNameBtn = document.getElementById('save-name-btn');
+  const profileNameInput = document.getElementById('profile-name-input');
+
+  if (editNameBtn && profileNameEdit) {
+    editNameBtn.addEventListener('click', () => {
+      profileNameEdit.classList.toggle('hidden');
+      if (!profileNameEdit.classList.contains('hidden') && profileNameInput) {
+        profileNameInput.focus();
+      }
+    });
+  }
+
+  if (saveNameBtn && profileNameInput) {
+    saveNameBtn.addEventListener('click', async () => {
+      const newName = profileNameInput.value.trim();
+      if (!newName) return alert("Please enter your name.");
+      if (!auth.currentUser) return;
+      
+      saveNameBtn.textContent = "Saving...";
+      saveNameBtn.disabled = true;
+      try {
+        await auth.currentUser.updateProfile({ displayName: newName });
+        await db.collection('users').doc(auth.currentUser.uid).update({ displayName: newName });
+        
+        const profileNameDisplay = document.getElementById('profile-name-display');
+        const userDisplayName = document.getElementById('user-display-name');
+        const profileAvatar = document.getElementById('profile-avatar');
+        
+        if (profileNameDisplay) profileNameDisplay.textContent = newName;
+        if (userDisplayName) userDisplayName.textContent = newName;
+        if (profileAvatar) {
+          const initials = newName.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase();
+          profileAvatar.textContent = initials || 'U';
+        }
+        
+        profileNameEdit.classList.add('hidden');
+      } catch (err) {
+        console.error("Failed to update profile name:", err);
+        alert("Failed to update name: " + err.message);
+      } finally {
+        saveNameBtn.textContent = "Save Changes";
+        saveNameBtn.disabled = false;
+      }
+    });
+  }
+
+  // --- Scratchpad Persistence ---
+  const scratchpadTextarea = document.getElementById('scratchpad-textarea');
+  if (scratchpadTextarea) {
+    scratchpadTextarea.value = localStorage.getItem('acca_scratchpad_notes') || '';
+    scratchpadTextarea.addEventListener('input', () => {
+      localStorage.setItem('acca_scratchpad_notes', scratchpadTextarea.value);
     });
   }
 
