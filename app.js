@@ -1,2102 +1,2800 @@
-// Hide splash screen if already shown this session
-if (sessionStorage.getItem('splashShown')) {
-  const splash = document.getElementById('splash-screen');
-  if (splash) {
-    splash.style.display = 'none';
-  }
-}
+// ==========================================================================
+// ACCA Study Hub — Unified AA, FR & CSEB Application Engine
+// Integrates acca-mock-portal (Firebase v8 + Firestore + Tools + FR Assets)
+// with the Study Hub Chapters/Tabs UI for (AA) Audit and Assurance.
+// ==========================================================================
 
-// Register Service Worker for PWA
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('service-worker.js').then(reg => {
-      reg.onupdatefound = () => {
-        const installingWorker = reg.installing;
-        installingWorker.onstatechange = () => {
-          if (installingWorker.state === 'installed' && navigator.serviceWorker.controller) {
-            const toast = document.getElementById('update-toast');
-            if (toast) toast.classList.remove('hidden');
-          }
+(function () {
+    'use strict';
+
+    const CATALOG = window.COURSES_CATALOG || {};
+    const GLOSSARY = window.AA_GLOSSARY || [];
+
+    // ----------------------------------------------------------------------
+    // Security & Utility Helpers
+    // ----------------------------------------------------------------------
+    function esc(str) {
+        return String(str ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    // Minimal safe HTML sanitizer for Quill rich text notes stored in Firestore
+    function sanitizeHtml(html) {
+        const raw = String(html ?? '');
+        if (!raw.trim()) return '';
+        const tpl = document.createElement('template');
+        tpl.innerHTML = raw;
+        const allowedTags = new Set(['P', 'BR', 'STRONG', 'B', 'EM', 'I', 'U', 'S', 'STRIKE', 'H1', 'H2', 'H3', 'H4', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'PRE', 'CODE', 'SPAN', 'SUB', 'SUP', 'A']);
+        const walk = (node) => {
+            [...node.childNodes].forEach((child) => {
+                if (child.nodeType === 1) {
+                    if (!allowedTags.has(child.tagName)) {
+                        const text = document.createTextNode(child.textContent || '');
+                        child.replaceWith(text);
+                        return;
+                    }
+                    [...child.attributes].forEach((attr) => {
+                        const name = attr.name.toLowerCase();
+                        if (name.startsWith('on')) {
+                            child.removeAttribute(attr.name);
+                        } else if (child.tagName === 'A' && name === 'href') {
+                            const href = safeUrl(attr.value);
+                            if (href) {
+                                child.setAttribute('href', href);
+                                child.setAttribute('target', '_blank');
+                                child.setAttribute('rel', 'noopener noreferrer');
+                            } else {
+                                child.removeAttribute('href');
+                            }
+                        } else if (name !== 'style' && name !== 'class') {
+                            child.removeAttribute(attr.name);
+                        }
+                    });
+                    walk(child);
+                } else if (child.nodeType === 8) {
+                    child.remove();
+                }
+            });
         };
-      };
-    }).catch(err => console.log('Service worker registration failed: ', err));
-  });
-}
-
-document.addEventListener('DOMContentLoaded', async () => { try {
-
-  const firebaseConfig = {
-    apiKey: "AIzaSyCnL8zEma0QfE0GIUsTilPI096d9KhFCvQ",
-    authDomain: "accahub-587a4.firebaseapp.com",
-    projectId: "accahub-587a4",
-    storageBucket: "accahub-587a4.firebasestorage.app",
-    messagingSenderId: "86306342854",
-    appId: "1:86306342854:web:46b1625c44e5aae69b14c7",
-    measurementId: "G-HL9M8NWKJK"
-  };
-
-  // Initialize Firebase (v8)
-  if (!firebase.apps.length) {
-    firebase.initializeApp(firebaseConfig);
-  }
-  
-  // Initialize Firebase App Check with reCAPTCHA Enterprise (Only in production)
-  if (window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1' && window.location.hostname !== '') {
-    const appCheck = firebase.appCheck();
-    appCheck.activate(
-      new firebase.appCheck.ReCaptchaV3Provider('6LcRySgtAAAAADDwDo2z-_MKx5FKaapKYAFhdH8O'),
-      true // isTokenAutoRefreshEnabled
-    );
-  }
-
-  const auth = firebase.auth();
-  const db = firebase.firestore();
-  
-  // Enable offline persistence so local actions resolve immediately
-  db.enablePersistence({ synchronizeTabs: true }).catch(err => {
-    if (err.code === 'failed-precondition') {
-      console.warn('Firestore persistence notice: multiple tabs open');
-    } else if (err.code === 'unimplemented') {
-      console.warn('Firestore persistence notice: browser unsupported');
-    }
-  });
-  
-  // --- Session Tracking Logic ---
-  async function loadSessionHistory() {
-    const container = document.getElementById('study-history-container');
-    if (!container || !auth.currentUser) return;
-    
-    try {
-      const snap = await db.collection('users').doc(auth.currentUser.uid).collection('sessions').get({ source: 'server' });
-      
-      if (snap.empty) {
-        container.innerHTML = '<p style="color: var(--text-light); text-align: center; padding: 20px; margin: 0;">No study history available.</p>';
-        return;
-      }
-      
-      const allSessions = [];
-      snap.forEach(doc => allSessions.push(doc.data()));
-      
-      // Sort in memory (descending by loginTime)
-      allSessions.sort((a, b) => {
-        const timeA = a.loginTime ? a.loginTime.toMillis() : 0;
-        const timeB = b.loginTime ? b.loginTime.toMillis() : 0;
-        return timeB - timeA;
-      });
-      
-      // Group by date and sum total time
-      let sumAllMinutes = 0;
-      const grouped = {};
-      allSessions.forEach(data => {
-        sumAllMinutes += (data.durationMinutes || 0);
-        const dateStr = data.date || 'Unknown Date';
-        if (!grouped[dateStr]) grouped[dateStr] = { totalMinutes: 0, sessions: [] };
-        grouped[dateStr].totalMinutes += (data.durationMinutes || 0);
-        grouped[dateStr].sessions.push(data);
-      });
-      
-      // Keep global tracker in sync
-      if (typeof totalStudyMinutes !== 'undefined') {
-          totalStudyMinutes = sumAllMinutes;
-          if (typeof updateTimeUI === 'function') updateTimeUI();
-      }
-      
-      let html = '<div style="overflow-x: auto;"><table style="width: 100%; border-collapse: separate; border-spacing: 0; margin-top: 5px;">';
-      html += '<thead><tr style="background: var(--bg-color);"><th style="padding: 12px 15px; text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 2px solid var(--border-color); color: var(--text-light); font-weight: 600; border-radius: 6px 0 0 0;">Date</th><th style="padding: 12px 15px; text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 2px solid var(--border-color); color: var(--text-light); font-weight: 600;">Total Duration</th><th style="padding: 12px 15px; text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 2px solid var(--border-color); color: var(--text-light); font-weight: 600;">Sessions Logged</th><th style="padding: 12px 15px; text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 2px solid var(--border-color); color: var(--text-light); font-weight: 600; border-radius: 0 6px 0 0;">Status</th></tr></thead><tbody>';
-      
-      let rowCount = 0;
-      for (const [date, group] of Object.entries(grouped)) {
-        const formattedDate = new Date(date).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
-        
-        let durationStr = '0 mins';
-        const hrs = Math.floor(group.totalMinutes / 60);
-        const mins = group.totalMinutes % 60;
-        if (hrs > 0 && mins > 0) durationStr = `${hrs} hr ${mins} mins`;
-        else if (hrs > 0) durationStr = `${hrs} hr`;
-        else durationStr = `${mins} mins`;
-        
-        const hasActive = group.sessions.some(s => !s.logoutTime && s.sessionId === currentSessionId);
-        const statusHTML = hasActive 
-          ? '<span style="color: #F59E0B; background: rgba(245, 158, 11, 0.1); padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: 600;">Active Session</span>'
-          : '<span style="color: #10B981; background: rgba(16, 185, 129, 0.1); padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: 600;">Completed</span>';
-          
-        const rowStyle = "transition: background 0.2s ease; cursor: default;";
-        
-        html += `<tr style="${rowStyle}" onmouseover="this.style.background='var(--bg-color)'" onmouseout="this.style.background='transparent'">
-                   <td style="padding: 15px; font-size: 14px; font-weight: 500; color: var(--text-main); border-bottom: 1px solid var(--border-color);"><div style="display:flex;align-items:center;gap:8px;"><i data-lucide="calendar" style="width:16px;height:16px;color:var(--acca-red);"></i> ${formattedDate}</div></td>
-                   <td style="padding: 15px; font-size: 14px; font-weight: 600; color: var(--acca-red); border-bottom: 1px solid var(--border-color);">${durationStr}</td>
-                   <td style="padding: 15px; font-size: 14px; color: var(--text-light); border-bottom: 1px solid var(--border-color);">${group.sessions.length} Session${group.sessions.length > 1 ? 's' : ''}</td>
-                   <td style="padding: 15px; font-size: 14px; border-bottom: 1px solid var(--border-color);">${statusHTML}</td>
-                 </tr>`;
-        rowCount++;
-      }
-      
-      if (rowCount === 0) {
-          html += `<tr><td colspan="4" style="padding: 30px; text-align: center; color: var(--text-light);">No study history available yet.</td></tr>`;
-      }
-      
-      html += '</tbody></table></div>';
-      container.innerHTML = html;
-      if (typeof lucide !== 'undefined') lucide.createIcons();
-    } catch (error) {
-      console.error('Error loading session history:', error);
-      container.innerHTML = `<p style="color: var(--conf-red); text-align: center; padding: 20px; margin: 0;">Failed to load study history: ${error.message}</p>`;
-    }
-  }
-
-  lucide.createIcons();
-
-  // Global toggle function for Study Hub Accordion
-  window.toggleAccordion = function(headerElement) {
-    const parentItem = headerElement.closest('.sh-acc-item');
-    if (!parentItem) return;
-    const bodyElement = parentItem.querySelector('.sh-acc-body');
-    const icon = parentItem.querySelector('.sh-acc-header-right i');
-    
-    if (bodyElement && bodyElement.style.display === 'block') {
-       bodyElement.style.display = 'none';
-       parentItem.classList.remove('active');
-       if (icon) icon.setAttribute('data-lucide', 'chevron-down');
-    } else if (bodyElement) {
-       bodyElement.style.display = 'block';
-       parentItem.classList.add('active');
-       if (icon) icon.setAttribute('data-lucide', 'chevron-up');
-    }
-    if (window.lucide) window.lucide.createIcons();
-  };
-
-  window.toggleFilterMenu = function() {
-     const menu = document.getElementById('filter-dropdown');
-     if (menu) {
-        menu.classList.toggle('hidden');
-     }
-  };
-
-  window.applyFilters = function() {
-     const onlyBookmarked = document.getElementById('filter-bookmarked').checked;
-     const items = document.querySelectorAll('.sh-acc-item');
-     
-     items.forEach(item => {
-        const isBookmarked = item.dataset.bookmarked === 'true';
-        if (onlyBookmarked && !isBookmarked) {
-           item.style.display = 'none';
-        } else {
-           item.style.display = 'block';
-        }
-     });
-  };
-
-  window.expandAllChapters = function() {
-     document.querySelectorAll('.sh-acc-item').forEach(item => {
-        item.classList.add('active');
-        const body = item.querySelector('.sh-acc-body');
-        if (body) body.style.display = 'block';
-        
-        const icon = item.querySelector('.sh-acc-header-right i');
-        if (icon) icon.setAttribute('data-lucide', 'chevron-up');
-     });
-     if (window.lucide) window.lucide.createIcons();
-  };
-
-  window.collapseAllChapters = function() {
-     document.querySelectorAll('.sh-acc-item').forEach(item => {
-        item.classList.remove('active');
-        const body = item.querySelector('.sh-acc-body');
-        if (body) body.style.display = 'none';
-        
-        const icon = item.querySelector('.sh-acc-header-right i');
-        if (icon) icon.setAttribute('data-lucide', 'chevron-down');
-     });
-     if (window.lucide) window.lucide.createIcons();
-  };
-
-  // Switch Sub-Tabs in Study Hub
-  window.switchShTab = function(clickedTab) {
-    const tabs = document.querySelectorAll('.sh-tab');
-    tabs.forEach(t => t.classList.remove('active'));
-    clickedTab.classList.add('active');
-    
-    const tabName = clickedTab.textContent.trim();
-    if (tabName === 'Table of Contents' && window.closeReaderView) {
-       window.closeReaderView();
-    }
-    
-    // Apply filtering logic
-    const items = document.querySelectorAll('.sh-acc-item');
-    
-    items.forEach(item => {
-      let show = true;
-      if (tabName === 'Bookmarks') {
-        show = item.dataset.bookmarked === 'true';
-      } else if (tabName === 'Notes') {
-        const rtd = item.querySelector('.rich-text-display');
-        const hasNotes = rtd && rtd.textContent.trim().length > 0;
-        const hasLinks = item.querySelectorAll('.sh-link-item').length > 0;
-        show = hasNotes || hasLinks;
-      } else if (tabName === 'Confidence Levels') {
-        // Keep all visible for this tab, maybe we sort later
-        show = true;
-      } else if (tabName === 'Highlights') {
-        // We can hide all if not implemented, or just show all
-        show = true;
-      }
-      item.style.display = show ? 'block' : 'none';
-    });
-  };
-
-  // Toggle My Account
-  window.toggleMyAccount = function() {
-    const profileTab = document.getElementById('tab-profile');
-    if (!profileTab) return;
-    const isProfileVisible = profileTab.style.display === 'block';
-    
-    if (!isProfileVisible) {
-      document.querySelectorAll('.sh-nav li').forEach(li => li.classList.remove('active'));
-      if (typeof hideAllStudyHubTabs === 'function') {
-        hideAllStudyHubTabs();
-      } else {
-        ['sh-content-wrapper', 'tab-qb', 'tab-planner', 'tab-examchart', 'tab-tracker'].forEach(id => {
-          const el = document.getElementById(id);
-          if (el) { el.classList.add('hidden'); el.style.display = 'none'; }
-        });
-      }
-      profileTab.classList.remove('hidden');
-      profileTab.style.display = 'block';
-      profileTab.style.opacity = '1';
-      profileTab.style.visibility = 'visible';
-      loadSessionHistory();
-    } else {
-      const navCh = document.getElementById('nav-chapters');
-      if(navCh) navCh.classList.add('active');
-      if (typeof window.showStudyChapters === 'function') {
-        window.showStudyChapters();
-      } else {
-        profileTab.classList.add('hidden');
-        profileTab.style.display = 'none';
-        const cw = document.getElementById('sh-content-wrapper');
-        if (cw) { cw.classList.remove('hidden'); cw.style.display = 'block'; }
-      }
-    }
-  };
-
-  window.toggleMyAccountFromML = function() {
-      if (!window.currentCourse) {
-          window.startStudy('acca');
-      } else {
-          window.showScreen('study');
-      }
-      
-      const profileTab = document.getElementById('tab-profile');
-      const contentWrapper = document.getElementById('sh-content-wrapper');
-      const qbTab = document.getElementById('tab-qb');
-      const plannerTab = document.getElementById('tab-planner');
-      
-      document.querySelectorAll('.sh-nav li').forEach(li => li.classList.remove('active'));
-      
-      if (contentWrapper) {
-         contentWrapper.classList.add('hidden');
-         contentWrapper.style.display = 'none';
-      }
-       const trackerTab = document.getElementById('tab-tracker');
-       const examTab = document.getElementById('tab-examchart');
-       if (trackerTab) { trackerTab.classList.add('hidden'); trackerTab.style.display = 'none'; }
-       if (plannerTab) { plannerTab.classList.add('hidden'); plannerTab.style.display = 'none'; }
-       if (examTab) { examTab.classList.add('hidden'); examTab.style.display = 'none'; }
-       if (qbTab) {
-         qbTab.classList.add('hidden');
-         qbTab.style.display = 'none';
-      }
-      if (profileTab) {
-         profileTab.classList.remove('hidden');
-         profileTab.style.display = 'block';
-         profileTab.style.visibility = 'visible';
-         profileTab.style.opacity = '1';
-         loadSessionHistory();
-      }
-  };
-
-  window.hideAllStudyHubTabs = function() {
-    ['sh-content-wrapper', 'tab-qb', 'tab-planner', 'tab-examchart', 'tab-tracker', 'tab-profile'].forEach(id => {
-      const el = document.getElementById(id);
-      if (el) { el.classList.add('hidden'); el.style.display = 'none'; }
-    });
-  };
-  const hideAllStudyHubTabs = window.hideAllStudyHubTabs;
-
-  window.showStudyChapters = function() {
-    document.querySelectorAll('.sh-nav li').forEach(li => li.classList.remove('active'));
-    const navCh = document.getElementById('nav-chapters');
-    if(navCh) navCh.classList.add('active');
-    hideAllStudyHubTabs();
-    const el = document.getElementById('sh-content-wrapper');
-    if (el) { el.classList.remove('hidden'); el.style.display = 'block'; }
-    const frBanner = document.getElementById('fr-exam-banner');
-    if (frBanner) frBanner.style.display = (typeof currentCourse !== 'undefined' && currentCourse === 'cseb') ? 'none' : 'flex';
-  };
-
-  window.showQuestionBanks = function() {
-    document.querySelectorAll('.sh-nav li').forEach(li => li.classList.remove('active'));
-    const navQb = document.getElementById('nav-qb');
-    if(navQb) navQb.classList.add('active');
-    hideAllStudyHubTabs();
-    const el = document.getElementById('tab-qb');
-    if (el) { el.classList.remove('hidden'); el.style.display = 'block'; }
-    renderQuestionBanks();
-  };
-
-  window.showDayPlanner = function() {
-    document.querySelectorAll('.sh-nav li').forEach(li => li.classList.remove('active'));
-    const navPl = document.getElementById('nav-planner');
-    if(navPl) navPl.classList.add('active');
-    hideAllStudyHubTabs();
-    const el = document.getElementById('tab-planner');
-    if (el) { el.classList.remove('hidden'); el.style.display = 'block'; }
-    if (window.renderPlannerDays) {
-      const container = document.getElementById('planner-pills-container');
-      if (container && container.children.length === 0) {
-        window.renderPlannerDays();
-        if (window.switchPlannerDay) window.switchPlannerDay(1);
-      }
-    }
-    if (window.lucide) window.lucide.createIcons();
-  };
-
-  window.showExamChart = function() {
-    document.querySelectorAll('.sh-nav li').forEach(li => li.classList.remove('active'));
-    const navEx = document.getElementById('nav-examchart');
-    if(navEx) navEx.classList.add('active');
-    hideAllStudyHubTabs();
-    const el = document.getElementById('tab-examchart');
-    if (el) { el.classList.remove('hidden'); el.style.display = 'block'; }
-    if (window.lucide) window.lucide.createIcons();
-    updateExamCountdown();
-  };
-
-  window.switchExamChartTab = function(tabNumber) {
-    [1, 2, 3].forEach(num => {
-      const el = document.getElementById(`chart-content-${num}`);
-      const btn = document.getElementById(`chart-tab-btn-${num}`);
-      if (el) {
-        if (num === tabNumber) {
-          el.classList.remove('hidden');
-          el.style.display = 'block';
-        } else {
-          el.classList.add('hidden');
-          el.style.display = 'none';
-        }
-      }
-      if (btn) {
-        if (num === tabNumber) {
-          btn.style.background = 'var(--acca-red)';
-          btn.style.color = 'white';
-          btn.style.border = 'none';
-        } else {
-          btn.style.background = 'var(--panel-bg)';
-          btn.style.color = 'var(--text-main)';
-          btn.style.border = '1px solid var(--border-color)';
-        }
-      }
-    });
-    if (window.lucide) window.lucide.createIcons();
-  };
-
-  function updateExamCountdown() {
-    const target = new Date('2026-12-10T09:00:00');
-    const now = new Date();
-    const diffDays = Math.ceil((target - now) / (1000 * 60 * 60 * 24));
-    const text = diffDays > 0 ? `${diffDays} Days Remaining` : 'Exam Day / Completed';
-    const badge = document.getElementById('chart-countdown-text');
-    if (badge) badge.textContent = text;
-    document.querySelectorAll('.exam-countdown-badge').forEach(b => {
-      b.textContent = "\u23F3 " + text + " to Dec 10 Exam";
-    });
-  }
-  setTimeout(updateExamCountdown, 1000);
-
-  window.renderPlannerDays = function() {
-    const container = document.getElementById('planner-pills-container');
-    if (!container || !window.fr30DayPlan) return;
-    container.innerHTML = '';
-    window.fr30DayPlan.forEach(dayData => {
-      const btn = document.createElement('button');
-      btn.id = `planner-btn-${dayData.day}`;
-      btn.className = 'sh-btn';
-      btn.textContent = `Day ${dayData.day}`; btn.style.padding = "8px 16px"; btn.style.borderRadius = "20px";
-      btn.style.background = 'var(--panel-bg)';
-      btn.style.color = 'var(--text-main)';
-      btn.style.border = '1px solid var(--border-color)';
-      btn.style.fontWeight = '600';
-      btn.onclick = () => window.switchPlannerDay(dayData.day);
-      container.appendChild(btn);
-    });
-  };
-
-  window.switchPlannerDay = function(dayNumber) {
-    if (!window.fr30DayPlan) return;
-    const titleEl = document.getElementById('planner-header-title');
-    if (titleEl) titleEl.textContent = `Day ${dayNumber} Plan`;
-
-    // Update buttons
-    window.fr30DayPlan.forEach(dayData => {
-      const btnEl = document.getElementById(`planner-btn-${dayData.day}`);
-      if (btnEl) {
-        if (dayData.day === dayNumber) {
-          btnEl.style.background = 'var(--acca-red)';
-          btnEl.style.color = 'white';
-          btnEl.style.border = '1px solid var(--acca-red)';
-        } else {
-          btnEl.style.background = 'var(--panel-bg)';
-          btnEl.style.color = 'var(--text-main)';
-          btnEl.style.border = '1px solid var(--border-color)';
-        }
-      }
-    });
-
-    // Render Content
-    const contentContainer = document.getElementById('planner-content-container');
-    if (!contentContainer) return;
-    
-    const dayData = window.fr30DayPlan.find(d => d.day === dayNumber);
-    if (!dayData) return;
-
-    let areasHtml = '';
-    dayData.areas.forEach(area => {
-      areasHtml += `<li><strong>${area}</strong></li>`;
-    });
-
-    let tasksHtml = '';
-    dayData.tasks.forEach((task, tIdx) => {
-      const taskKey = `planner_day_${dayNumber}_task_${tIdx}`;
-      const isChecked = localStorage.getItem(taskKey) === 'true';
-      tasksHtml += `
-        <label style="display: flex; align-items: center; gap: 10px; cursor: pointer; font-size: 14px; color: var(--text-main); padding: 4px 0;">
-          <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="localStorage.setItem('${taskKey}', this.checked)" style="width: 16px; height: 16px; cursor: pointer; accent-color: var(--acca-red);"> ${task}
-        </label>
-      `;
-    });
-
-    contentContainer.innerHTML = `
-      <div class="sh-grid-2" style="gap: 20px; margin-bottom: 30px;">
-        <div class="hub-card" style="border-top: 4px solid #3b82f6;">
-          <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: #3b82f6;">
-            <i data-lucide="target" style="width: 22px; height: 22px;"></i>
-            <h3 style="margin: 0; font-size: 16px; color: var(--text-main);">Day ${dayData.day} Focus</h3>
-          </div>
-          <p style="font-size: 17px; font-weight: 600; margin: 0; color: var(--text-main);">${dayData.focus}</p>
-        </div>
-
-        <div class="hub-card" style="border-top: 4px solid #10b981;">
-          <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: #10b981;">
-            <i data-lucide="book" style="width: 22px; height: 22px;"></i>
-            <h3 style="margin: 0; font-size: 16px; color: var(--text-main);">Topic / Chapter</h3>
-          </div>
-          <p style="font-size: 16px; font-weight: 600; margin: 0; color: var(--text-main);">${dayData.topic}</p>
-        </div>
-
-        <div class="hub-card" style="border-top: 4px solid #f59e0b;">
-          <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: #f59e0b;">
-            <i data-lucide="clock" style="width: 22px; height: 22px;"></i>
-            <h3 style="margin: 0; font-size: 16px; color: var(--text-main);">Study Hours</h3>
-          </div>
-          <p style="font-size: 18px; font-weight: bold; margin: 0; color: var(--text-main);">${dayData.hours}</p>
-        </div>
-
-        <div class="hub-card" style="border-top: 4px solid #8b5cf6;">
-          <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: #8b5cf6;">
-            <i data-lucide="check-circle-2" style="width: 22px; height: 22px;"></i>
-            <h3 style="margin: 0; font-size: 16px; color: var(--text-main);">Practice Target</h3>
-          </div>
-          <p style="font-size: 16px; margin: 0; color: var(--text-main);"><strong>${dayData.practice}</strong> <span style="color: var(--text-light); font-size: 14px;">(Numericals: ${dayData.numericals})</span></p>
-        </div>
-
-        <div class="hub-card" style="border-top: 4px solid #ec4899;">
-          <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: #ec4899;">
-            <i data-lucide="star" style="width: 22px; height: 22px;"></i>
-            <h3 style="margin: 0; font-size: 16px; color: var(--text-main);">Key Areas to Focus</h3>
-          </div>
-          <ul style="margin: 0; padding-left: 20px; color: var(--text-main); font-size: 15px; line-height: 1.6;">
-            ${areasHtml}
-          </ul>
-        </div>
-
-        <div class="hub-card" style="border-top: 4px solid #06b6d4;">
-          <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px; color: #06b6d4;">
-            <i data-lucide="file-text" style="width: 22px; height: 22px;"></i>
-            <h3 style="margin: 0; font-size: 16px; color: var(--text-main);">Study Material & Tasks</h3>
-          </div>
-          <p style="font-size: 14px; margin: 0 0 10px 0; color: var(--text-light);">Material: <strong>${dayData.material}</strong></p>
-          <div style="display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border-color); padding-top: 10px;">
-            <strong style="font-size: 13px; color: var(--text-main); text-transform: uppercase;">End of Day Task List:</strong>
-            ${tasksHtml}
-          </div>
-        </div>
-      </div>
-    `;
-    if (window.lucide) window.lucide.createIcons();
-  };
-
-  function renderQuestionBanks() {
-     const qbList = document.getElementById('qb-list');
-     if (!qbList) return;
-     qbList.innerHTML = '';
-     
-     if (currentCourse === 'acca') {
-        qbList.innerHTML = `
-          <div class="hub-card" style="display: flex; flex-direction: column; align-items: flex-start; position: relative;">
-             <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; margin-bottom: 8px;">
-               <h3 style="margin: 0; display: flex; align-items: center; gap: 8px;">
-                 Kaplan Kit
-                 <span style="background: #10B981; color: white; font-size: 10px; font-weight: 800; padding: 2px 8px; border-radius: 12px; letter-spacing: 0.5px; text-transform: uppercase; box-shadow: 0 2px 6px rgba(16, 185, 129, 0.3);">NEW</span>
-               </h3>
-             </div>
-             <p style="color: var(--text-light); flex-grow: 1; margin-bottom: 20px;">Updated official practice questions and exam kit from Kaplan.</p>
-             <a href="https://drive.google.com/file/d/1suFWOEDgFVTq9E2e6QepuKSVCD52kgDo/view?usp=drive_link" target="_blank" rel="noopener noreferrer" class="sh-btn" style="background: var(--acca-red); color: white; text-decoration: none; width: 100%; text-align: center; display: inline-flex; align-items: center; justify-content: center; gap: 8px; font-weight: 600; padding: 12px; border-radius: 8px; box-shadow: 0 4px 12px rgba(225, 37, 27, 0.25); transition: all 0.2s;">
-               <i data-lucide="external-link" style="width: 16px; height: 16px;"></i> Open Kaplan Kit
-             </a>
-          </div>
-          <div class="hub-card" style="display: flex; flex-direction: column; align-items: flex-start; position: relative;">
-             <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; margin-bottom: 8px;">
-               <h3 style="margin: 0;">BPP Kit</h3>
-             </div>
-             <p style="color: var(--text-light); flex-grow: 1; margin-bottom: 20px;">Practice questions and exam kits from BPP.</p>
-             <a href="https://drive.google.com/file/d/1yguhn00XCrSdiDlYxGPKAie0EECaq01l/view?usp=drive_link" target="_blank" rel="noopener noreferrer" class="sh-btn" style="background: var(--acca-red); color: white; text-decoration: none; width: 100%; text-align: center; display: inline-flex; align-items: center; justify-content: center; gap: 8px; font-weight: 600; padding: 12px; border-radius: 8px; box-shadow: 0 4px 12px rgba(225, 37, 27, 0.25); transition: all 0.2s;">
-               <i data-lucide="external-link" style="width: 16px; height: 16px;"></i> Open BPP Kit
-             </a>
-          </div>
-        `;
-        if (window.lucide) window.lucide.createIcons();
-     } else {
-        qbList.innerHTML = `<p style="grid-column: span 2; color: var(--text-light);">No question banks available for this course yet.</p>`;
-     }
-  }
-
-  // --- DOM Elements ---
-  const screens = {
-    login: document.getElementById('login-screen'),
-    register: document.getElementById('register-screen'),
-    forgot: document.getElementById('forgot-screen'),
-    mylearning: document.getElementById('mylearning-screen'),
-    study: document.getElementById('study-screen')
-  };
-
-  const loginForm = document.getElementById('login-form');
-  const usernameInput = document.getElementById('username');
-  const passwordInput = document.getElementById('password');
-  const loginBtn = document.getElementById('login-btn');
-  const togglePassword = document.getElementById('toggle-password');
-
-  // Register Logic
-  const registerForm = document.getElementById('register-form');
-  const regNameInput = document.getElementById('reg-name');
-  const regEmailInput = document.getElementById('reg-email');
-  const regPasswordInput = document.getElementById('reg-password');
-  const regConfirmInput = document.getElementById('reg-confirm');
-  const registerBtn = document.getElementById('register-btn');
-  const regCourseAcca = document.getElementById('reg-course-acca');
-  const regCourseCseb = document.getElementById('reg-course-cseb');
-
-  // Forgot Password Logic
-  const forgotForm = document.getElementById('forgot-form');
-  const forgotEmailInput = document.getElementById('forgot-email');
-  const forgotBtn = document.getElementById('forgot-btn');
-
-  // Links
-  const linkCreateAccount = document.getElementById('link-create-account');
-  const linkForgotPassword = document.getElementById('link-forgot-password');
-  const linkBackLogin1 = document.getElementById('link-back-login-1');
-  const linkBackLogin2 = document.getElementById('link-back-login-2');
-
-  const navLogout = document.getElementById('nav-logout');
-
-  // Tools Widgets
-  const calcWidget = document.getElementById('calculator-widget');
-  const closeCalc = document.getElementById('close-calc');
-  const scratchpadWidget = document.getElementById('scratchpad-widget');
-  const closeScratchpad = document.getElementById('close-scratchpad');
-
-  // Global click listeners for dropdowns
-  document.addEventListener('click', (e) => {
-    // Course dropdown
-    const courseContainer = document.getElementById('course-dropdown-container');
-    const courseMenu = document.getElementById('course-dropdown-menu');
-    if (courseContainer && courseMenu && !courseContainer.contains(e.target)) {
-      courseMenu.classList.add('hidden');
-    }
-    
-    // Filter dropdown
-    const filterBtn = document.querySelector('.sh-filter-btn');
-    const filterMenu = document.getElementById('filter-dropdown');
-    if (filterBtn && filterMenu && !filterBtn.contains(e.target) && !filterMenu.contains(e.target)) {
-      filterMenu.classList.add('hidden');
-    }
-  });
-
-  let userDataCache = { history: [], topics: {} };
-
-  // --- View Management ---
-  function showScreen(screenName) {
-    Object.values(screens).forEach(s => {
-      if(s) s.classList.add('hidden');
-    });
-    if(screens[screenName]) screens[screenName].classList.remove('hidden');
-    lucide.createIcons();
-  }
-  window.showScreen = showScreen;
-
-  // Exposed for inline onClick attributes
-  window.startStudy = function(courseId) {
-    if(window.switchCourse) {
-      window.switchCourse(courseId);
-    }
-    
-    // Ensure dashboard is visible and account/qb profiles are hidden
-    const profileTab = document.getElementById('tab-profile');
-    const contentWrapper = document.getElementById('sh-content-wrapper');
-    const qbTab = document.getElementById('tab-qb');
-    
-    if (profileTab) {
-       profileTab.classList.add('hidden');
-       profileTab.style.display = 'none';
-    }
-    if (qbTab) {
-       qbTab.classList.add('hidden');
-       qbTab.style.display = 'none';
-    }
-    if (contentWrapper) {
-       contentWrapper.classList.remove('hidden');
-       contentWrapper.style.display = 'block';
-    }
-    
-    document.querySelectorAll('.sh-nav li').forEach(li => li.classList.remove('active'));
-    const navCh = document.getElementById('nav-chapters');
-    if (navCh) navCh.classList.add('active');
-    
-    showScreen('study');
-  };
-
-  window.switchMLTab = function(tabName) {
-    document.querySelectorAll('.ml-tab').forEach(tab => {
-      tab.style.color = 'var(--text-light)';
-      tab.style.borderBottom = 'none';
-      tab.classList.remove('active');
-    });
-    
-    const activeTab = document.getElementById('tab-ml-' + tabName);
-    if(activeTab) {
-      activeTab.style.color = '#E3000F';
-      activeTab.style.borderBottom = '2px solid #E3000F';
-      activeTab.classList.add('active');
-    }
-    
-    const inProgressContent = document.getElementById('ml-inprogress-content');
-    const emptyContent = document.getElementById('ml-empty-content');
-    
-    if(tabName === 'inprogress' || tabName === 'dashboard') {
-      inProgressContent.style.display = 'block';
-      emptyContent.style.display = 'none';
-      const headerTitle = document.querySelector('#ml-inprogress-content h2');
-      if (headerTitle) {
-        headerTitle.textContent = tabName === 'dashboard' ? 'Dashboard Overview' : 'In Progress';
-      }
-    } else {
-      inProgressContent.style.display = 'none';
-      emptyContent.style.display = 'block';
-      emptyContent.innerHTML = `<div style="font-size: 14px;">No courses found in ${tabName.toUpperCase()}.</div>`;
-    }
-  };
-
-  async function updateDashboardData() {
-    const user = auth.currentUser;
-    if (!user) return;
-    
-    // UI Course Enrollment Check
-    if (window.userProfile && window.userProfile.enrolledCourses) {
-       let isCSEBEnrolled = window.userProfile.enrolledCourses.includes('cseb');
-       const csebCard = document.getElementById('cseb-card');
-       const availableContainer = document.getElementById('available-courses-container');
-       const inprogressContainer = document.getElementById('ml-inprogress-content').querySelector('div');
-       const availableSection = document.getElementById('ml-available-content');
-       if (csebCard) {
-         // Patch: Remove CSEB if user is enrolled in both
-         if (isCSEBEnrolled && window.userProfile.enrolledCourses.includes('acca')) {
-            window.userProfile.enrolledCourses = window.userProfile.enrolledCourses.filter(c => c !== 'cseb');
-            db.collection('users').doc(user.uid).update({ enrolledCourses: window.userProfile.enrolledCourses });
-            isCSEBEnrolled = false;
-         }
-
-         if (isCSEBEnrolled) {
-            inprogressContainer.appendChild(csebCard);
-            availableSection.style.display = 'none';
-            document.getElementById('cseb-status-badge').textContent = 'Enrolled';
-            document.getElementById('cseb-status-badge').style.background = 'var(--panel-bg)';
-            document.getElementById('cseb-status-badge').style.color = 'var(--text-main)';
-            const dropdownBtn = document.getElementById('cseb-dropdown-btn');
-           if (dropdownBtn) dropdownBtn.style.display = 'flex';
-           document.getElementById('cseb-actions').innerHTML = `
-              <button onclick="openCourseDetails('cseb')"  style="width: 100%; padding: 10px; background: transparent; border: 1px solid #E3000F; color: #E3000F; font-size: 14px; cursor: pointer; border-radius: 6px; transition: all 0.2s;" onmouseover="this.style.background='#E3000F'; this.style.color='#fff'" onmouseout="this.style.background='transparent'; this.style.color='#E3000F'">View Course Details</button>
-              <button onclick="startStudy('cseb')" style="width: 100%; padding: 10px; background: #E3000F; border: none; color: white; font-size: 14px; font-weight: 600; cursor: pointer; border-radius: 6px; transition: background 0.2s;" onmouseover="this.style.background='#B8000C'" onmouseout="this.style.background='#E3000F'">Study</button>
-            `;
-         } else {
-            availableContainer.appendChild(csebCard);
-            availableSection.style.display = 'block';
-            document.getElementById('cseb-status-badge').textContent = 'Available';
-            document.getElementById('cseb-status-badge').style.background = '#10B981';
-            document.getElementById('cseb-status-badge').style.color = '#fff';
-            const dropdownBtn = document.getElementById('cseb-dropdown-btn');
-           if (dropdownBtn) dropdownBtn.style.display = 'none';
-           if (window.currentCourse === 'cseb') window.switchCourse('acca');
-           document.getElementById('cseb-actions').innerHTML = `
-              <button onclick="window.enrollCourse('cseb')"  style="width: 100%; padding: 10px; background: #10B981; border: none; color: white; font-size: 14px; font-weight: 600; cursor: pointer; border-radius: 6px; transition: background 0.2s;" onmouseover="this.style.background='#059669'" onmouseout="this.style.background='#10B981'">Enroll Now (Free)</button>
-            `;
-         }
-       }
-    }
-    
-    const displayNameElem = document.getElementById('user-display-name');
-    const profileNameElem = document.getElementById('profile-name-display');
-    const profileEmailElem = document.getElementById('profile-email-display');
-    const profileInputElem = document.getElementById('profile-name-input');
-    const profileAvatar = document.getElementById('profile-avatar');
-    
-    const displayName = user.displayName || (user.email ? user.email.split('@')[0] : 'ACCA Student');
-    
-    if(displayNameElem) displayNameElem.textContent = displayName;
-    if(profileNameElem) profileNameElem.textContent = displayName;
-    if(profileEmailElem) profileEmailElem.textContent = user.email || '';
-    if(profileInputElem) profileInputElem.value = displayName;
-    if(profileAvatar) {
-      // Get up to two initials
-      const initials = displayName.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase();
-      profileAvatar.textContent = initials || 'U';
-    }
-    
-    // Fetch Firestore Data
-    try {
-        const userDoc = await db.collection("users").doc(user.uid).get();
-        if (userDoc.exists) {
-          const data = userDoc.data();
-          if (profileEmailElem) profileEmailElem.textContent = data.email || user.email;
-          if (data.displayName) {
-            if (profileNameElem) profileNameElem.textContent = data.displayName;
-            if (displayNameElem) displayNameElem.textContent = data.displayName;
-            if (profileInputElem) profileInputElem.value = data.displayName;
-          }
-          userDataCache = data;
-          if (!userDataCache.history) userDataCache.history = [];
-          if (!userDataCache.topics) userDataCache.topics = {};
-        }
-        loadSessionHistory();
-      } catch (err) {
-        console.error("Error fetching user data", err);
-      }
-  }
-
-  // --- Course Structure ---
-  const courseStructure = {
-    acca: [
-      "Chapter 1: International Financial Reporting Standards",
-      "Chapter 2: Conceptual Framework",
-      "Chapter 3: IFRS 18 Presentation and Disclosure in Financial Statements",
-      "Chapter 4: IAS 8 Basis of Preparation of Financial Statements",
-      "Chapter 5: IFRS 15 Revenue from Contracts with Customers",
-      "Chapter 6: Inventories and Agriculture",
-      "Chapter 7: IAS 16 Property, Plant and Equipment",
-      "Chapter 8: IAS 23 Borrowing Costs",
-      "Chapter 9: Government grants",
-      "Chapter 10: IAS 40 Investment Property",
-      "Chapter 11: IAS 38 Intangible Assets",
-      "Chapter 12: IFRS 5 Non-current Assets Held for Sale and Discontinued Operations",
-      "Chapter 13: IAS 36 Impairment of Assets",
-      "Chapter 14: IFRS 16 Leases",
-      "Chapter 15: IAS 37 Provisions, Contingent Liabilities and Contingent Assets",
-      "Chapter 16: IAS 10 Events after the Reporting Period",
-      "Chapter 17: IAS 12 Income Taxes",
-      "Chapter 18: Financial Instruments",
-      "Chapter 19: Foreign Currency Transactions",
-      "Chapter 20: IAS 33 Earnings per Share",
-      "Chapter 21: Conceptual Principles of Groups",
-      "Chapter 22: Consolidated Statement of Financial Position",
-      "Chapter 23: Goodwill",
-      "Chapter 24: Consolidated Statement of Profit or Loss",
-      "Chapter 25: Investments in Associates",
-      "Chapter 26: Analysis and Interpretation",
-      "Chapter 27: IAS 7 Statement of Cash Flows",
-      "Additional Notes"
-    ],
-    cseb: [
-      "Banking",
-      "Reasoning",
-      "Accountancy",
-      "Cooperation",
-      "KCS Act and Rules",
-      "English"
-    ]
-  };
-  window.courseStructure = courseStructure;
-  
-  let currentCourse = 'acca';
-
-  // --- Modals and Toggles ---
-  window.switchCourse = function(courseValue) {
-    if (courseValue) {
-      currentCourse = courseValue;
-      const topSel = document.getElementById('course-selector-top');
-      const mainSel = document.getElementById('course-selector-main');
-      if (topSel) topSel.value = courseValue;
-      if (mainSel) mainSel.value = courseValue;
-      
-      const titleStr = courseValue === 'acca' ? 'For Exams from September 2026 to June 2027 - (FR) Financial Reporting' : 'Kerala Co-operative Service Examination Board (CSEB)';
-      const headingDisplay = document.getElementById('course-heading-display');
-      const titleDisplay = document.getElementById('course-title-display');
-      
-      if (headingDisplay) headingDisplay.textContent = titleStr;
-      if (titleDisplay) titleDisplay.textContent = titleStr;
-      window.currentCourse = courseValue;
-      
-      // Hide ACCA FR-specific navigation items (Tracker, Exam Chart Strategy, Planner) & discovery banner for CSEB
-      const navTracker = document.getElementById('nav-tracker');
-      const navExamChart = document.getElementById('nav-examchart');
-      const navPlanner = document.getElementById('nav-planner');
-      const frExamBanner = document.getElementById('fr-exam-banner');
-
-      if (courseValue === 'cseb') {
-        if (navTracker) navTracker.style.display = 'none';
-        if (navExamChart) navExamChart.style.display = 'none';
-        if (navPlanner) navPlanner.style.display = 'none';
-        if (frExamBanner) frExamBanner.style.display = 'none';
-
-        // If currently viewing an ACCA-specific tab, automatically switch to Chapters view
-        const tabExamChart = document.getElementById('tab-examchart');
-        const tabTracker = document.getElementById('tab-tracker');
-        const tabPlanner = document.getElementById('tab-planner');
-        if ((tabExamChart && !tabExamChart.classList.contains('hidden')) ||
-            (tabTracker && !tabTracker.classList.contains('hidden')) ||
-            (tabPlanner && !tabPlanner.classList.contains('hidden'))) {
-          if (typeof window.showStudyChapters === 'function') window.showStudyChapters();
-        }
-      } else {
-        if (navTracker) navTracker.style.display = 'flex';
-        if (navExamChart) navExamChart.style.display = 'flex';
-        if (navPlanner) navPlanner.style.display = 'flex';
-        if (frExamBanner) frExamBanner.style.display = 'flex';
-      }
-    }
-    renderChapters();
-  };
-
-  let quill;
-  const initQuill = () => {
-    const qlContainer = document.getElementById('quill-editor');
-    if (qlContainer && window.Quill && !quill) {
-      quill = new Quill('#quill-editor', {
-        theme: 'snow',
-        placeholder: 'Write your notes here...',
-        modules: {
-          toolbar: [
-            [{ 'header': [1, 2, 3, false] }],
-            ['bold', 'italic', 'underline', 'strike'],
-            [{ 'color': [] }, { 'background': [] }],
-            [{ 'list': 'ordered'}, { 'list': 'bullet' }],
-            ['clean']
-          ]
-        }
-      });
-    }
-  };
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initQuill);
-  } else {
-    initQuill();
-  }
-
-  window.calcAppend = function(val) { document.getElementById('calc-display').value += val; };
-  window.calcClear = function() { document.getElementById('calc-display').value = ''; };
-  window.calcCalculate = function() {
-    try {
-      const expr = document.getElementById('calc-display').value.replace(/×/g, '*').replace(/÷/g, '/');
-      const sanitized = expr.replace(/[^0-9+\-*/().]/g, '');
-      const result = Function('"use strict"; return (' + sanitized + ')')();
-      document.getElementById('calc-display').value = Number.isFinite(result) ? result : 'Error';
-    } catch(e) { document.getElementById('calc-display').value = 'Error'; }
-  };
-
-  let currentModalChapterId = null;
-  let currentModalLinks = [];
-
-  window.openNotesModal = function(chapterId, htmlContent, linksArray, titleString) {
-    currentModalChapterId = chapterId;
-    currentModalLinks = linksArray ? [...linksArray] : [];
-    document.getElementById('notes-modal-title').textContent = "Edit Notes - " + chapterId.replace(/_/g, ' ').toUpperCase();
-    document.getElementById('notes-modal-custom-title').value = titleString || '';
-    if (!quill && window.Quill) {
-      initQuill();
-    }
-    if (quill && quill.root) {
-      quill.root.innerHTML = htmlContent || '';
-    }
-    renderModalLinks();
-    const saveBtn = document.getElementById('modal-save-btn');
-    if (saveBtn) {
-      saveBtn.textContent = "Save Changes";
-      saveBtn.disabled = false;
-    }
-    document.getElementById('notes-modal').classList.remove('hidden');
-  };
-
-  window.closeNotesModal = function() {
-    document.getElementById('notes-modal').classList.add('hidden');
-    currentModalChapterId = null;
-  };
-
-  window.editingLinkIdx = -1;
-
-  window.renderModalLinks = function() {
-    const list = document.getElementById('modal-links-list');
-    list.innerHTML = '';
-    currentModalLinks.forEach((l, idx) => {
-       const li = document.createElement('li');
-       li.className = 'sh-link-item';
-       li.style.display = 'flex';
-       li.style.justifyContent = 'space-between';
-       li.style.alignItems = 'center';
-       
-       const titleLink = document.createElement('a');
-       titleLink.href = l.url;
-       titleLink.target = '_blank';
-       titleLink.textContent = l.title;
-       titleLink.style.flex = '1';
-       titleLink.style.marginRight = '10px';
-       titleLink.style.overflow = 'hidden';
-       titleLink.style.textOverflow = 'ellipsis';
-       
-       const btnGroup = document.createElement('div');
-       btnGroup.style.display = 'flex';
-       btnGroup.style.gap = '5px';
-       
-       const upBtn = document.createElement('button');
-       upBtn.innerHTML = '<i data-lucide="arrow-up" style="width:16px;height:16px;"></i>';
-       upBtn.className = 'sh-del-btn';
-       upBtn.style.padding = '5px';
-       upBtn.onclick = () => window.moveModalLinkUp(idx);
-       if (idx === 0) upBtn.style.visibility = 'hidden';
-       
-       const downBtn = document.createElement('button');
-       downBtn.innerHTML = '<i data-lucide="arrow-down" style="width:16px;height:16px;"></i>';
-       downBtn.className = 'sh-del-btn';
-       downBtn.style.padding = '5px';
-       downBtn.onclick = () => window.moveModalLinkDown(idx);
-       if (idx === currentModalLinks.length - 1) downBtn.style.visibility = 'hidden';
-       
-       const editBtn = document.createElement('button');
-       editBtn.innerHTML = '<i data-lucide="edit-2" style="width:16px;height:16px;"></i>';
-       editBtn.className = 'sh-del-btn';
-       editBtn.style.padding = '5px';
-       editBtn.onclick = () => window.editModalLink(idx);
-       
-       const delBtn = document.createElement('button');
-       delBtn.innerHTML = '<i data-lucide="trash-2" style="width:16px;height:16px;"></i>';
-       delBtn.className = 'sh-del-btn';
-       delBtn.style.color = '#ef4444';
-       delBtn.style.padding = '5px';
-       delBtn.onclick = () => {
-         currentModalLinks.splice(idx, 1);
-         if(window.editingLinkIdx === idx) {
-            window.editingLinkIdx = -1;
-            const btn = document.getElementById('add-link-btn');
-            if(btn) btn.textContent = "Add Link";
-            document.getElementById('modal-link-title').value = '';
-            document.getElementById('modal-link-url').value = '';
-         } else if (window.editingLinkIdx > idx) {
-            window.editingLinkIdx--;
-         }
-         renderModalLinks();
-       };
-       
-       btnGroup.appendChild(upBtn);
-       btnGroup.appendChild(downBtn);
-       btnGroup.appendChild(editBtn);
-       btnGroup.appendChild(delBtn);
-       
-       li.appendChild(titleLink);
-       li.appendChild(btnGroup);
-       list.appendChild(li);
-    });
-    if (window.lucide) window.lucide.createIcons();
-  };
-
-  window.moveModalLinkUp = function(idx) {
-    if (idx > 0) {
-      const temp = currentModalLinks[idx];
-      currentModalLinks[idx] = currentModalLinks[idx - 1];
-      currentModalLinks[idx - 1] = temp;
-      if (window.editingLinkIdx === idx) window.editingLinkIdx--;
-      else if (window.editingLinkIdx === idx - 1) window.editingLinkIdx++;
-      renderModalLinks();
-    }
-  };
-
-  window.moveModalLinkDown = function(idx) {
-    if (idx < currentModalLinks.length - 1) {
-      const temp = currentModalLinks[idx];
-      currentModalLinks[idx] = currentModalLinks[idx + 1];
-      currentModalLinks[idx + 1] = temp;
-      if (window.editingLinkIdx === idx) window.editingLinkIdx++;
-      else if (window.editingLinkIdx === idx + 1) window.editingLinkIdx--;
-      renderModalLinks();
-    }
-  };
-
-  window.editModalLink = function(idx) {
-    window.editingLinkIdx = idx;
-    const l = currentModalLinks[idx];
-    document.getElementById('modal-link-title').value = l.title;
-    document.getElementById('modal-link-url').value = l.url;
-    const btn = document.getElementById('add-link-btn');
-    if(btn) btn.textContent = "Update Link";
-  };
-
-  window.addModalLink = function() {
-    const t = document.getElementById('modal-link-title').value.trim();
-    const u = document.getElementById('modal-link-url').value.trim();
-    if(t && u) {
-      if (window.editingLinkIdx !== -1) {
-        currentModalLinks[window.editingLinkIdx] = {title: t, url: u};
-        window.editingLinkIdx = -1;
-        const btn = document.getElementById('add-link-btn');
-        if(btn) btn.textContent = "Add Link";
-      } else {
-        currentModalLinks.push({title: t, url: u});
-      }
-      document.getElementById('modal-link-title').value = '';
-      document.getElementById('modal-link-url').value = '';
-      renderModalLinks();
-    } else {
-      alert("Provide title and URL");
-    }
-  };
-
-  window.setSyncStatus = function(status) {
-    const textEl = document.getElementById('sync-status');
-    const containerEl = document.getElementById('sync-status-container');
-    if (!textEl || !containerEl) return;
-    
-    if (status === 'Syncing...') {
-      containerEl.innerHTML = '<i data-lucide="upload-cloud" style="width: 20px; height: 20px; margin-bottom: 3px;"></i><span id="sync-status" style="font-size: 11px; color: var(--text-light);">Syncing...</span>';
-    } else {
-      containerEl.innerHTML = '<i data-lucide="cloud-check" style="width: 20px; height: 20px; margin-bottom: 3px;"></i><span id="sync-status" style="font-size: 11px; color: var(--text-light);">Synced</span>';
-    }
-    if (window.lucide) window.lucide.createIcons({ root: containerEl });
-  };
-
-  window.saveNotesModal = async function() {
-    if (!currentModalChapterId) return;
-    const btn = document.getElementById('modal-save-btn');
-    if (btn) {
-      btn.textContent = "Saving...";
-      btn.disabled = true;
-    }
-    setSyncStatus("Syncing...");
-    
-    if (!quill && window.Quill) {
-      initQuill();
-    }
-    const htmlContent = (typeof quill !== 'undefined' && quill && quill.root) ? quill.root.innerHTML : '';
-    const customTitleElem = document.getElementById('notes-modal-custom-title');
-    const customTitle = customTitleElem ? customTitleElem.value.trim() : '';
-
-    // 1. Immediately store in memory cache & localStorage so user's work is NEVER lost!
-    window.chapterDataCache = window.chapterDataCache || {};
-    window.chapterDataCache[currentModalChapterId] = {
-      htmlContent: htmlContent,
-      localLinks: [...currentModalLinks],
-      localTitle: customTitle
-    };
-
-    try {
-      localStorage.setItem('local_notes_' + currentModalChapterId, JSON.stringify({
-        notesHtml: htmlContent,
-        notesTitle: customTitle,
-        links: currentModalLinks,
-        updatedAt: Date.now()
-      }));
-    } catch(err) {
-      console.warn("LocalStorage warning:", err);
+        walk(tpl.content);
+        return tpl.innerHTML;
     }
 
-    // 2. Save to Cloud Firestore with safety timeout race
-    try {
-      const savePromise = db.collection("course_content").doc(currentModalChapterId).set({
-        notesHtml: htmlContent,
-        notesTitle: customTitle,
-        links: currentModalLinks,
-        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-      }, { merge: true });
-
-      const timeoutPromise = new Promise((_, reject) => 
-        setTimeout(() => reject(new Error("Cloud sync timed out, saved locally")), 6000)
-      );
-
-      await Promise.race([savePromise, timeoutPromise]);
-      
-      if (btn) btn.textContent = "Saved!";
-      setSyncStatus("Saved");
-      setTimeout(() => {
-        if (btn) {
-          btn.textContent = "Save Changes";
-          btn.disabled = false;
-        }
-        closeNotesModal();
-        renderChapters(); 
-      }, 700);
-    } catch(e) {
-      console.warn("Cloud save notice:", e);
-      // Saved locally fallback
-      if (btn) btn.textContent = "Saved Locally!";
-      setSyncStatus("Saved");
-      setTimeout(() => {
-        if (btn) {
-          btn.textContent = "Save Changes";
-          btn.disabled = false;
-        }
-        closeNotesModal();
-        renderChapters();
-      }, 900);
-    }
-  };
-
-  window.toggleSearch = function() {
-    const m = document.getElementById('search-modal');
-    m.classList.toggle('hidden');
-    if (!m.classList.contains('hidden')) {
-      document.getElementById('search-input').focus();
-      window.performSearch();
-    }
-  };
-
-  window.clearNotifications = function() {
-    const list = document.getElementById('notif-list');
-    const badgeD = document.getElementById('notif-badge-desktop');
-    const badgeM = document.getElementById('notif-badge-mobile');
-    if(list) list.innerHTML = '<li style="padding: 10px 0; color: var(--text-light); text-align: center;">You have no new notifications.</li>';
-    if(badgeD) badgeD.style.display = 'none';
-    if(badgeM) badgeM.style.display = 'none';
-  };
-  
-  window.toggleNotifications = function() {
-    const m = document.getElementById('notif-modal');
-    m.classList.toggle('hidden');
-  };
-
-  window.performSearch = function() {
-    const query = document.getElementById('search-input').value.toLowerCase();
-    const resultsUl = document.getElementById('search-results');
-    resultsUl.innerHTML = '';
-    
-    if (!query) return;
-
-    let found = false;
-    courseStructure[currentCourse].forEach((ch, idx) => {
-      if (ch.toLowerCase().includes(query)) {
-        found = true;
-        const li = document.createElement('li');
-        li.style.padding = '8px';
-        li.style.borderBottom = '1px solid var(--border-color)';
-        li.style.cursor = 'pointer';
-        li.textContent = ch;
-        li.onclick = () => {
-          window.toggleSearch();
-          window.showStudyChapters();
-          setTimeout(() => {
-            const accs = document.querySelectorAll('.sh-acc-item');
-            if (accs[idx]) {
-              const header = accs[idx].querySelector('.sh-acc-header');
-              if (header) {
-                  const bodyElement = header.nextElementSibling;
-                  if (bodyElement && bodyElement.style.display !== 'block') {
-                      window.toggleAccordion(header);
-                  }
-              }
-              accs[idx].scrollIntoView({behavior: 'smooth', block: 'center'});
-            }
-          }, 150);
-        };
-        resultsUl.appendChild(li);
-      }
-    });
-    
-    if (!found) {
-      resultsUl.innerHTML = '<li style="padding: 12px; color: var(--text-light); text-align: center;">No chapters found.</li>';
-    }
-  };
-
-  window.toggleBookmark = async function(e, chapterId, btn) {
-    e.stopPropagation();
-    if (!auth.currentUser) return alert("Please login to save progress.");
-    
-    setSyncStatus("Syncing...");
-    const item = btn.closest('.sh-acc-item');
-    const isBookmarked = item.dataset.bookmarked === 'true';
-    const newState = !isBookmarked;
-    
-    item.dataset.bookmarked = newState;
-    
-    if (newState) {
-      btn.classList.add('active');
-      btn.innerHTML = '<i data-lucide="star" fill="currentColor" style="width: 18px;"></i>';
-    } else {
-      btn.classList.remove('active');
-      btn.innerHTML = '<i data-lucide="star" style="width: 18px;"></i>';
-    }
-    lucide.createIcons();
-    
-    // Save to Firebase
-    db.collection("users").doc(auth.currentUser.uid).collection("progress").doc(chapterId).set({
-      bookmarked: newState
-    }, { merge: true }).then(() => setSyncStatus("Saved"));
-  };
-
-  window.setConfidence = async function(chapterId, level, dotElement) {
-    if (!auth.currentUser) return alert("Please login to save progress.");
-    
-    setSyncStatus("Syncing...");
-    const container = dotElement.parentElement;
-    container.querySelectorAll('.conf-dot').forEach(d => d.classList.remove('active'));
-    dotElement.classList.add('active');
-    
-    const item = dotElement.closest('.sh-acc-item');
-    item.dataset.confidence = level;
-    
-    // Save to Firebase
-    db.collection("users").doc(auth.currentUser.uid).collection("progress").doc(chapterId).set({
-      confidence: level
-    }, { merge: true }).then(() => setSyncStatus("Saved"));
-  };
-  
-  async function loadUserProgress() {
-    if (!auth.currentUser) return;
-    
-    const em = document.getElementById('profile-email-display');
-    if (em) em.textContent = auth.currentUser.email || "No email";
-    
-    try {
-      const snap = await db.collection("users").doc(auth.currentUser.uid).collection("progress").get();
-      let bookmarkCount = 0;
-      let highConfCount = 0;
-      let accaMastered = 0;
-      let csebMastered = 0;
-      
-      snap.forEach(doc => {
-        const chapterId = doc.id;
-        const data = doc.data();
-        
-        if (data.bookmarked) bookmarkCount++;
-        if (data.confidence === 'green') {
-           highConfCount++;
-           if (chapterId.startsWith('cseb_')) csebMastered++;
-           else if (chapterId.startsWith('chapter_')) accaMastered++;
-        }
-        
-        const item = document.querySelector(`.sh-acc-item[data-chapter-id="${chapterId}"]`);
-        if (item) {
-          if (data.bookmarked) {
-            item.dataset.bookmarked = 'true';
-            const btn = item.querySelector('.bookmark-btn');
-            if (btn) {
-              btn.classList.add('active');
-              btn.innerHTML = '<i data-lucide="star" fill="currentColor" style="width: 18px;"></i>';
-            }
-          }
-          if (data.confidence) {
-            item.dataset.confidence = data.confidence;
-            const dot = item.querySelector(`.conf-dot.${data.confidence}`);
-            if (dot) dot.classList.add('active');
-          }
-        }
-      });
-      
-      const bEl = document.getElementById('stat-bookmarks');
-      const cEl = document.getElementById('stat-confidence');
-      if (bEl) bEl.textContent = bookmarkCount;
-      if (cEl) cEl.textContent = highConfCount;
-      
-      // Update progress percentages
-      const accaTotal = typeof courseStructure !== 'undefined' && courseStructure.acca ? courseStructure.acca.length : 1;
-      const csebTotal = typeof courseStructure !== 'undefined' && courseStructure.cseb ? courseStructure.cseb.length : 1;
-      
-      const accaPercent = Math.floor((accaMastered / accaTotal) * 100);
-      const csebPercent = Math.floor((csebMastered / csebTotal) * 100);
-      
-      const pAcca = document.getElementById('progress-acca');
-      const pCseb = document.getElementById('progress-cseb');
-      if (pAcca) pAcca.textContent = accaPercent + '% Completed';
-      if (pCseb) pCseb.textContent = csebPercent + '% Completed';
-      
-      if (window.lucide) window.lucide.createIcons();
-    } catch (e) {
-      console.error("Error loading progress:", e);
-    }
-  }
-
-  window.renderChapters = async function() {
-    const container = document.getElementById('chapters-accordion');
-    if (!container) return;
-    
-    container.innerHTML = '<div style="padding:20px; color:var(--text-light); text-align:center;"><i data-lucide="loader" style="width:20px;height:20px;display:inline-block;animation:spin 1s linear infinite;"></i><br>Loading syllabus...</div>';
-    if (window.lucide) window.lucide.createIcons();
-    
-    let notesData = {};
-    try {
-       const snapshot = await db.collection("course_content").get();
-       snapshot.forEach(doc => { notesData[doc.id] = doc.data(); });
-    } catch(e) {
-       console.error("Error fetching notes data for syllabus", e);
-    }
-
-    // Merge locally saved notes overrides so changes are instantly visible
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key && key.startsWith('local_notes_')) {
-        const chId = key.replace('local_notes_', '');
+    function safeUrl(raw) {
+        const s = String(raw ?? '').trim();
+        if (!s) return null;
         try {
-          const localVal = JSON.parse(localStorage.getItem(key));
-          if (localVal) {
-            notesData[chId] = Object.assign(notesData[chId] || {}, localVal);
-          }
-        } catch(err) {}
-      }
+            const parsed = new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`);
+            return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null;
+        } catch {
+            return null;
+        }
     }
 
-    container.innerHTML = '';
-    const chapters = courseStructure[currentCourse];
-    
-    chapters.forEach((chTitle, i) => {
-      const chapterId = currentCourse === 'acca' ? 'chapter_' + (i + 1) : currentCourse + '_chapter_' + (i + 1);
-      
-      let htmlContent = "";
-      let localLinks = [];
-      let localTitle = "";
-      
-      if (notesData[chapterId]) {
-         const data = notesData[chapterId];
-         htmlContent = data.notesHtml || "";
-         if (!htmlContent && data.notes) htmlContent = `<p>${data.notes}</p>`; // legacy
-         localTitle = data.notesTitle || "";
-         localLinks = data.links || [];
-      } else {
-         if (currentUserIsAdmin) {
-             htmlContent = "<p style='color: var(--text-light);'>No notes or resources present. Press 'Edit Notes' to add them.</p>";
-         } else {
-             htmlContent = "<p style='color: var(--text-light);'>No content available for this chapter yet.</p>";
-         }
-      }
-      
-      let finalHtml = htmlContent;
-      if (!finalHtml || finalHtml.trim() === '' || finalHtml.trim() === '<p><br></p>') {
-         if (currentUserIsAdmin) {
-             finalHtml = "<p style='color: var(--text-light); font-style: italic;'>No notes or resources present. Press 'Edit Notes' to add them.</p>";
-         } else {
-             finalHtml = "<p style='color: var(--text-light); font-style: italic;'>No content available for this chapter yet.</p>";
-         }
-      }
-      
-      if (localTitle) {
-         finalHtml = `<h3 style="margin-top:0; color: var(--text-main); font-size: 18px; font-weight: 600;">${localTitle}</h3>` + finalHtml;
-      }
-      
-      let linksHtml = "";
-      if (localLinks && localLinks.length > 0) {
-         linksHtml = '<h4 style="margin-top: 25px; margin-bottom: 10px; font-size: 16px; color: var(--text-main);">Resources & Links</h4><ul class="sh-links-list" style="list-style-type: none; padding-left: 0;">';
-         localLinks.forEach(l => {
-            linksHtml += `<li class="sh-link-item" style="margin-bottom: 10px;"><a href="${l.url}" target="_blank" style="color: #E3000F; text-decoration: none; display: flex; align-items: center; gap: 8px;"><i data-lucide="external-link" style="width: 16px;"></i> ${l.title}</a></li>`;
-         });
-         linksHtml += '</ul>';
-      }
-      
-      // Register global cache for chapter data
-      window.chapterDataCache = window.chapterDataCache || {};
-      window.chapterDataCache[chapterId] = { htmlContent, localLinks, localTitle };
+    // Safe recursive-descent arithmetic evaluator (no eval / Function)
+    function evaluateExpression(expr) {
+        const tokens = String(expr || '').replace(/×/g, '*').replace(/÷/g, '/').replace(/−/g, '-').match(/\d*\.?\d+|[()+\-*/]/g);
+        if (!tokens || tokens.length === 0) return '';
+        let pos = 0;
+        const peek = () => tokens[pos];
+        const next = () => tokens[pos++];
 
-      const editBtnHtml = currentUserIsAdmin ? `<button class="sh-btn" style="margin-top: 20px;" onclick="window.triggerEditNotes('${chapterId}')">Edit Notes</button>` : '';
+        function parseExpr() {
+            let val = parseTerm();
+            while (peek() === '+' || peek() === '-') {
+                const op = next();
+                const rhs = parseTerm();
+                val = op === '+' ? val + rhs : val - rhs;
+            }
+            return val;
+        }
+        function parseTerm() {
+            let val = parseFactor();
+            while (peek() === '*' || peek() === '/') {
+                const op = next();
+                const rhs = parseFactor();
+                val = op === '*' ? val * rhs : val / rhs;
+            }
+            return val;
+        }
+        function parseFactor() {
+            const tok = peek();
+            if (tok === '+') { next(); return parseFactor(); }
+            if (tok === '-') { next(); return -parseFactor(); }
+            if (tok === '(') {
+                next();
+                const val = parseExpr();
+                if (peek() !== ')') throw new Error('Unbalanced parentheses');
+                next();
+                return val;
+            }
+            if (tok === undefined || !/^\d*\.?\d+$/.test(tok)) throw new Error('Invalid token');
+            next();
+            return Number(tok);
+        }
+        const result = parseExpr();
+        if (pos !== tokens.length || !Number.isFinite(result)) throw new Error('Invalid');
+        return Number(result.toPrecision(12));
+    }
 
-      const html = `
-        <div class="sh-acc-item" data-chapter-id="${chapterId}" data-bookmarked="false" data-confidence="none">
-          <div class="sh-acc-header" onclick="toggleAccordion(this)" tabindex="0" onkeydown="if(event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleAccordion(this); }">
-            <div class="sh-acc-header-left">
-              <button class="bookmark-btn" onclick="toggleBookmark(event, '${chapterId}', this)" title="Bookmark important chapter" style="margin-right: 10px; background: none; border: none; cursor: pointer; padding: 0;">
-                <i data-lucide="bookmark" style="width: 18px; color: var(--text-light);"></i>
-              </button>
-              <span><strong>${chTitle}</strong></span>
+    function uid(prefix = 'id') {
+        return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    }
+
+    // Map confidence between acca-mock-portal Firestore values ('red'|'yellow'|'green') and UI labels
+    function normalizeConf(val) {
+        if (val === 'green' || val === 'high') return 'high';
+        if (val === 'yellow' || val === 'medium') return 'medium';
+        if (val === 'red' || val === 'low') return 'low';
+        return '';
+    }
+    function toFirestoreConf(val) {
+        if (val === 'high') return 'green';
+        if (val === 'medium') return 'yellow';
+        if (val === 'low') return 'red';
+        return '';
+    }
+
+    // ----------------------------------------------------------------------
+    // State & Backends
+    // ----------------------------------------------------------------------
+    const fb = window.FirebaseBackend.init();
+    const auth = fb.auth;
+    const db = fb.db;
+    let fbUser = null;
+    let currentSessionId = null;
+    let studyTimerInterval = null;
+    let totalStudyMinutes = 0;
+
+    function createDefaultState() {
+        const presetAA = localStorage.getItem('acca_aa_exam_date_preset');
+        return {
+            examDates: {
+                aa: presetAA || CATALOG.aa?.defaultExamDate || '2027-03-01',
+                fr: CATALOG.fr?.defaultExamDate || '2026-12-10',
+                cseb: CATALOG.cseb?.defaultExamDate || '2027-04-15'
+            },
+            // Keyed by docId (e.g. aa_ch_01, chapter_1, cseb_chapter_1)
+            chapters: {},
+            highlights: [],
+            customFlashcards: [],
+            flashcardStatus: {},
+            customQuiz: [],
+            practiceLinks: { aa: [], fr: [], cseb: [] },
+            mockExams: [],
+            checklist: {},
+            localTracker: [],
+            sessions: []
+        };
+    }
+
+    function loadMergedState() {
+        const saved = window.AppStore.loadState();
+        const def = createDefaultState();
+        if (!saved) return def;
+
+        // Migrate any old unprefixed AA keys ('ch-01', 'before', 'glossary')
+        const migratedChapters = { ...(saved.chapters || {}) };
+        Object.keys(saved.chapters || {}).forEach((k) => {
+            if (k === 'before' && !migratedChapters.aa_before) migratedChapters.aa_before = saved.chapters[k];
+            else if (k === 'glossary' && !migratedChapters.aa_glossary) migratedChapters.aa_glossary = saved.chapters[k];
+            else if (/^ch-\d+$/.test(k)) {
+                const nk = 'aa_' + k.replace('-', '_');
+                if (!migratedChapters[nk]) migratedChapters[nk] = saved.chapters[k];
+            }
+        });
+
+        const mergedExamDates = { ...def.examDates, ...(saved.examDates || {}), ...(saved.examDate ? { aa: saved.examDate } : {}) };
+        // Migrate passed legacy Dec 10, 2026 FR default to upcoming sitting
+        if (!mergedExamDates.fr || mergedExamDates.fr === '2026-12-10') {
+            mergedExamDates.fr = CATALOG.fr?.defaultExamDate || '2027-03-01';
+        }
+
+        return {
+            ...def,
+            ...saved,
+            examDates: mergedExamDates,
+            chapters: migratedChapters,
+            highlights: Array.isArray(saved.highlights) ? saved.highlights : [],
+            customFlashcards: Array.isArray(saved.customFlashcards) ? saved.customFlashcards : [],
+            flashcardStatus: saved.flashcardStatus || {},
+            customQuiz: Array.isArray(saved.customQuiz) ? saved.customQuiz : [],
+            practiceLinks: typeof saved.practiceLinks === 'object' && !Array.isArray(saved.practiceLinks)
+                ? { aa: [], fr: [], cseb: [], ...saved.practiceLinks }
+                : { aa: Array.isArray(saved.practiceLinks) ? saved.practiceLinks : [], fr: [], cseb: [] },
+            mockExams: Array.isArray(saved.mockExams) ? saved.mockExams : [],
+            checklist: saved.checklist || {},
+            localTracker: Array.isArray(saved.localTracker) ? saved.localTracker : [],
+            activeCourses: saved.activeCourses && typeof saved.activeCourses === 'object'
+                ? { aa: true, fr: false, cseb: false, ...saved.activeCourses }
+                : { aa: true, fr: false, cseb: false }
+        };
+    }
+
+    // Performance: tiny in-memory caches & debounce helpers
+    const localNotesCache = Object.create(null);
+    let persistTimer = null;
+
+    function debounce(fn, ms) {
+        let t = null;
+        return (...args) => {
+            clearTimeout(t);
+            t = setTimeout(() => fn(...args), ms);
+        };
+    }
+
+    function flushPersist() {
+        if (persistTimer) {
+            clearTimeout(persistTimer);
+            persistTimer = null;
+        }
+        window.AppStore.saveState(state);
+    }
+
+    let state = loadMergedState();
+
+    function isCourseActive(courseId) {
+        if (!CATALOG[courseId]) return false;
+        if (state.activeCourses && typeof state.activeCourses[courseId] === 'boolean') {
+            return state.activeCourses[courseId];
+        }
+        return Boolean(CATALOG[courseId].active);
+    }
+
+    function firstActiveCourseId() {
+        return Object.keys(CATALOG).find((id) => isCourseActive(id)) || 'aa';
+    }
+
+    const storedCourse = window.AppStore.getActiveCourse();
+    let currentCourse = isCourseActive(storedCourse) ? storedCourse : firstActiveCourseId();
+    let expandedSet = new Set();
+    let openLinkFormSet = new Set();
+    let selectedHlColor = {};
+    let hlColorFilter = 'all';
+
+    // Cloud content cache (from Firestore course_content + local_notes_*)
+    let cloudContentCache = {};
+
+    // Flashcards / Quiz / Planner / Chart / Tracker UI states
+    let fcFilter = 'all', fcIndex = 0, fcFlipped = false, fcDeckOrder = null;
+    let quizFilter = 'all', quizIndex = 0, quizAnswers = {}, quizShowSummary = false;
+    let plannerActiveDay = 1;
+    let chartActiveTab = 1;
+    let trackerEntries = [];
+    let trackerSortCol = 'dateStr', trackerSortAsc = false;
+
+    // Quill modal state
+    let quill = null;
+    let editingDocId = null;
+    let editingLinks = [];
+    let editingLinkIdx = -1;
+
+    // ----------------------------------------------------------------------
+    // Course Helpers
+    // ----------------------------------------------------------------------
+    function course() {
+        return CATALOG[currentCourse] || CATALOG.aa;
+    }
+
+    function chapterById(docId) {
+        for (const key of Object.keys(CATALOG)) {
+            const hit = CATALOG[key].chapters.find((c) => c.docId === docId || c.id === docId);
+            if (hit) return { ...hit, courseId: key };
+        }
+        return null;
+    }
+
+    function getChapterState(docId) {
+        if (!state.chapters[docId]) {
+            state.chapters[docId] = { completed: false, bookmarked: false, confidence: '', note: '', links: [] };
+        }
+        return state.chapters[docId];
+    }
+
+    function getChapterContent(docId) {
+        const cloud = cloudContentCache[docId] || {};
+        if (!(docId in localNotesCache)) {
+            try {
+                const raw = localStorage.getItem('local_notes_' + docId);
+                localNotesCache[docId] = raw ? JSON.parse(raw) : null;
+            } catch {
+                localNotesCache[docId] = null;
+            }
+        }
+        const localLegacy = localNotesCache[docId];
+        return {
+            notesHtml: (localLegacy && localLegacy.notesHtml) || cloud.notesHtml || (cloud.notes ? `<p>${esc(cloud.notes)}</p>` : ''),
+            notesTitle: (localLegacy && localLegacy.notesTitle) || cloud.notesTitle || '',
+            links: (localLegacy && Array.isArray(localLegacy.links) ? localLegacy.links : null)
+                || (Array.isArray(cloud.links) ? cloud.links : [])
+        };
+    }
+
+    function getCombinedLinks(docId) {
+        const preloaded = (currentCourse === 'aa' && window.AA_PRELOADED_LINKS)
+            ? (window.AA_PRELOADED_LINKS[docId.replace(/^aa_ch_/, 'ch-').replace(/^aa_/, '')] || [])
+            : [];
+        const cloudLinks = getChapterContent(docId).links || [];
+        const localLinks = (state.chapters[docId] && state.chapters[docId].links) || [];
+        // Merge without duplicating exact URL+title pairs
+        const seen = new Set();
+        const out = [];
+        [
+            ...preloaded.map((l, i) => ({ ...l, id: `pre-${docId}-${i}`, preloaded: true, source: 'pre' })),
+            ...cloudLinks.map((l, i) => ({ ...l, id: `cld-${docId}-${i}`, type: l.type || 'Resource', source: 'cloud' })),
+            ...localLinks.map((l) => ({ ...l, source: 'local' }))
+        ].forEach((l) => {
+            const key = `${(l.title || '').trim()}|${(l.url || '').trim()}`;
+            if (!seen.has(key)) {
+                seen.add(key);
+                out.push(l);
+            }
+        });
+        return out;
+    }
+
+    function getAllFlashcards() {
+        return [...(window.AA_STARTER_FLASHCARDS || []), ...state.customFlashcards];
+    }
+
+    function getAllQuizQuestions() {
+        return [...(window.AA_STARTER_QUIZ || []), ...state.customQuiz];
+    }
+
+    function persist(immediate = true) {
+        if (immediate) {
+            flushPersist();
+            updateCountsAndProgress();
+            return;
+        }
+        clearTimeout(persistTimer);
+        persistTimer = setTimeout(() => {
+            persistTimer = null;
+            window.AppStore.saveState(state);
+            updateCountsAndProgress();
+        }, 180);
+    }
+
+    let toastTimer = null;
+    function showToast(msg) {
+        const el = document.getElementById('toast');
+        if (!el) return;
+        el.textContent = msg;
+        el.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+    }
+
+    function setSyncStatus(mode) {
+        const lbl = document.getElementById('syncLabel');
+        const txt = document.getElementById('syncStatusText');
+        const mlHint = document.getElementById('mlSyncHint');
+        const trHint = document.getElementById('trackerSyncHint');
+        if (mode === 'syncing') {
+            if (lbl) lbl.textContent = 'Syncing...';
+        } else if (fbUser) {
+            if (lbl) lbl.textContent = 'Synced';
+            if (txt) txt.textContent = `Signed in and syncing as ${fbUser.email}.`;
+            if (mlHint) mlHint.textContent = 'Cloud sync active';
+            if (trHint) trHint.textContent = 'Synced with your account';
+        } else {
+            if (lbl) lbl.textContent = 'Local';
+            if (txt) txt.textContent = 'Offline mode — sign in to sync your notes and progress across devices.';
+            if (mlHint) mlHint.textContent = 'Offline Local Mode';
+            if (trHint) trHint.textContent = 'Saved locally (sign in to sync)';
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Firestore Integration (preserves acca-mock-portal schema verbatim!)
+    // ----------------------------------------------------------------------
+    async function loadCloudCourseContent() {
+        if (!db) return;
+        try {
+            const snap = await db.collection('course_content').get();
+            snap.forEach((doc) => {
+                cloudContentCache[doc.id] = doc.data();
+            });
+            renderToc();
+            updateCountsAndProgress();
+        } catch (err) {
+            console.warn('Could not load course_content:', err.message);
+        }
+    }
+
+    async function loadCloudProgress() {
+        if (!db || !fbUser) return;
+        try {
+            const snap = await db.collection('users').doc(fbUser.uid).collection('progress').get();
+            snap.forEach((doc) => {
+                const docId = doc.id;
+                const d = doc.data() || {};
+                const cs = getChapterState(docId);
+                if (typeof d.bookmarked === 'boolean') cs.bookmarked = d.bookmarked;
+                if (d.confidence) cs.confidence = normalizeConf(d.confidence);
+                if (typeof d.completed === 'boolean') cs.completed = d.completed;
+            });
+            persist();
+            renderToc();
+            if (document.getElementById('view-mylearning').classList.contains('active')) renderMyLearning();
+        } catch (err) {
+            console.warn('Could not load user progress:', err.message);
+        }
+    }
+
+    function saveChapterProgressCloud(docId, patch) {
+        if (!db || !fbUser) return;
+        setSyncStatus('syncing');
+        const cloudPatch = {};
+        if (patch.bookmarked !== undefined) cloudPatch.bookmarked = patch.bookmarked;
+        if (patch.completed !== undefined) cloudPatch.completed = patch.completed;
+        if (patch.confidence !== undefined) cloudPatch.confidence = toFirestoreConf(patch.confidence);
+        db.collection('users').doc(fbUser.uid).collection('progress').doc(docId)
+            .set(cloudPatch, { merge: true })
+            .then(() => setSyncStatus('synced'))
+            .catch(() => setSyncStatus('synced'));
+    }
+
+    function startStudyTimer() {
+        if (studyTimerInterval) clearInterval(studyTimerInterval);
+        if (!db || !fbUser) return;
+
+        // Track AA study time separately from legacy FR analytics/time data
+        totalStudyMinutes = 0;
+        updateProfileStats();
+
+        db.collection('users').doc(fbUser.uid).collection('analytics').doc('time_aa').get()
+            .then((doc) => {
+                totalStudyMinutes = doc.exists ? (doc.data().totalMinutes || 0) : 0;
+                updateProfileStats();
+            })
+            .catch(() => {});
+
+        studyTimerInterval = setInterval(() => {
+            if (!fbUser || !db || currentCourse !== 'aa') return;
+            totalStudyMinutes++;
+            updateProfileStats();
+            db.collection('users').doc(fbUser.uid).collection('analytics').doc('time_aa').set({
+                totalMinutes: totalStudyMinutes,
+                course: 'aa',
+                lastActive: firebase.firestore.FieldValue.serverTimestamp()
+            }, { merge: true }).catch(() => {});
+            if (currentSessionId) {
+                db.collection('users').doc(fbUser.uid).collection('sessions').doc(currentSessionId).update({
+                    durationMinutes: firebase.firestore.FieldValue.increment(1)
+                }).catch(() => {});
+            }
+        }, 60000);
+    }
+
+    function stopStudyTimer() {
+        if (studyTimerInterval) {
+            clearInterval(studyTimerInterval);
+            studyTimerInterval = null;
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Theme, Account, Course Switcher & Countdown
+    // ----------------------------------------------------------------------
+    function applyAccountUI() {
+        const stored = window.AppStore.getCurrentUser();
+        const name = fbUser
+            ? (fbUser.displayName || (fbUser.email ? fbUser.email.split('@')[0] : 'ACCA Student'))
+            : (stored?.name || 'ACCA Student');
+        const email = fbUser ? (fbUser.email || '') : (stored?.email || 'guest@local.studyhub');
+        document.getElementById('accountName').textContent = name;
+        document.getElementById('accountEmail').textContent = email;
+        document.getElementById('accountUserHeader').textContent = fbUser ? 'Signed In Account' : 'Offline Profile';
+        setSyncStatus('synced');
+    }
+
+    function updateCourseHeader() {
+        const c = course();
+        document.getElementById('courseTitleFull').textContent = c.sessionLabel;
+        document.getElementById('courseTitleShort').textContent = c.shortLabel;
+        document.getElementById('chaptersPageTitle').textContent = `Chapters — ${c.code}`;
+        document.getElementById('railChCount').textContent = String(c.chapters.length);
+
+        ['aa', 'fr', 'cseb'].forEach((id) => {
+            const tag = document.getElementById(`tag-course-${id}`);
+            if (!tag) return;
+            const active = isCourseActive(id);
+            if (id === currentCourse && active) {
+                tag.className = 'active-tag';
+                tag.textContent = 'Current';
+                tag.style.display = 'inline-block';
+            } else if (active) {
+                tag.className = 'active-tag';
+                tag.textContent = 'Active';
+                tag.style.display = 'inline-block';
+            } else {
+                tag.className = 'inactive-tag';
+                tag.textContent = 'Inactive';
+                tag.style.display = 'inline-block';
+            }
+        });
+
+        // Show/hide course-specific rail items nicely
+        const isAA = currentCourse === 'aa';
+        const isFR = currentCourse === 'fr';
+        document.getElementById('rail-flashcards').style.display = isAA ? 'flex' : 'none';
+        document.getElementById('rail-quizzes').style.display = isAA ? 'flex' : 'none';
+        document.getElementById('rail-planner').style.display = isFR ? 'flex' : 'none';
+        document.getElementById('rail-examchart').style.display = (isAA || isFR) ? 'flex' : 'none';
+
+        populateFilterDropdown();
+        renderBanner();
+        updateCountdown();
+        updateCountsAndProgress();
+    }
+
+    function populateFilterDropdown() {
+        const sel = document.getElementById('tocFilter');
+        if (!sel) return;
+        const c = course();
+        const areaOpts = Object.entries(c.areas || {})
+            .filter(([k]) => k !== 'Intro')
+            .map(([k, lbl]) => `<option value="area-${esc(k)}">${esc(lbl)}</option>`)
+            .join('');
+        sel.innerHTML = `
+            <option value="all">Filter: All (${c.chapters.length})</option>
+            <option value="incomplete">Not Completed</option>
+            <option value="completed">Completed</option>
+            <option value="bookmarked">Bookmarked</option>
+            <option value="with-links">Has Study Links</option>
+            <option value="conf-low">Confidence: Low</option>
+            <option value="conf-medium">Confidence: Medium</option>
+            <option value="conf-high">Confidence: High</option>
+            ${areaOpts}
+        `;
+    }
+
+    function renderBanner() {
+        const slot = document.getElementById('courseBannerSlot');
+        if (!slot) return;
+        if (currentCourse === 'fr') {
+            const days = getDaysRemaining(state.examDates.fr || '2026-12-10');
+            slot.innerHTML = `
+                <div class="strategy-banner">
+                    <div>
+                        <div class="mb-12" style="margin-bottom:6px">
+                            <span class="strategy-banner-pill">FR EXAM PREP</span>
+                            <span class="strategy-banner-cd">${days > 0 ? `${days} days remaining` : 'Sitting passed / today'}</span>
+                        </div>
+                        <strong style="font-size:16px; display:block; margin-bottom:2px">Financial Reporting — Strategy &amp; 19-Standard Formula Chart</strong>
+                        <span style="font-size:12.5px; color:rgba(255,255,255,0.8)">Includes Kaplan &amp; BPP kits, 30-Day Study Plan, and downloadable Formula Book PDF.</span>
+                    </div>
+                    <button type="button" class="btn-primary" id="bannerOpenChartBtn">Open Chart &amp; Strategy →</button>
+                </div>`;
+            document.getElementById('bannerOpenChartBtn')?.addEventListener('click', () => switchView('examchart'));
+        } else {
+            slot.innerHTML = '';
+        }
+    }
+
+    function getDaysRemaining(dateStr) {
+        const t = new Date(`${dateStr}T09:00:00`);
+        if (isNaN(t.getTime())) return 0;
+        return Math.ceil((t.getTime() - Date.now()) / (1000 * 60 * 60 * 24));
+    }
+
+    function updateCountdown() {
+        const dateStr = state.examDates[currentCourse] || course().defaultExamDate;
+        const days = getDaysRemaining(dateStr);
+        const target = new Date(`${dateStr}T09:00:00`);
+        const textEl = document.getElementById('countdownText');
+        const lblEl = document.getElementById('examDateLabel');
+        if (textEl) {
+            textEl.textContent = days > 0 ? `${days}d left` : days === 0 ? 'Exam today!' : 'Sitting passed';
+        }
+        if (lblEl && !isNaN(target.getTime())) {
+            lblEl.textContent = `(${target.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })})`;
+        }
+    }
+
+    function switchCourse(courseId) {
+        if (!CATALOG[courseId]) return;
+        if (!isCourseActive(courseId)) {
+            showToast(`${CATALOG[courseId].code} is inactive — activate it from Home.`);
+            return;
+        }
+        currentCourse = courseId;
+        window.AppStore.setActiveCourse(courseId);
+        expandedSet.clear();
+        openLinkFormSet.clear();
+        updateCourseHeader();
+
+        // If on a view hidden for this course, jump to Chapters
+        const activePanel = document.querySelector('.view-panel.active')?.id;
+        if ((courseId !== 'aa' && (activePanel === 'view-flashcards' || activePanel === 'view-quizzes')) ||
+            (courseId !== 'fr' && activePanel === 'view-planner') ||
+            (courseId === 'cseb' && activePanel === 'view-examchart')) {
+            switchView('chapters');
+        } else {
+            renderActiveView();
+        }
+        showToast(`Switched to ${CATALOG[courseId].code}`);
+    }
+
+    function updateCountsAndProgress() {
+        const list = course().chapters;
+        const total = list.length;
+        const done = list.filter((c) => state.chapters[c.docId]?.completed).length;
+        const pct = total ? Math.round((done / total) * 100) : 0;
+
+        document.getElementById('progressSummaryText').textContent = `${done} / ${total} completed (${pct}%)`;
+        document.getElementById('progressSummaryBar').style.width = `${pct}%`;
+
+        const notesCount = list.filter((c) => {
+            const localNote = (state.chapters[c.docId]?.note || '').trim();
+            const richNote = getChapterContent(c.docId).notesHtml.replace(/<[^>]*>/g, '').trim();
+            return localNote.length > 0 || richNote.length > 0;
+        }).length;
+        const bmCount = list.filter((c) => state.chapters[c.docId]?.bookmarked).length;
+        const hlCount = state.highlights.filter((h) => !h.courseId || h.courseId === currentCourse).length;
+
+        document.getElementById('notesTabCount').textContent = notesCount ? ` (${notesCount})` : '';
+        document.getElementById('bookmarksTabCount').textContent = bmCount ? ` (${bmCount})` : '';
+        document.getElementById('highlightsTabCount').textContent = hlCount ? ` (${hlCount})` : '';
+        document.getElementById('railFcCount').textContent = String(getAllFlashcards().length);
+        document.getElementById('railQuizCount').textContent = String(getAllQuizQuestions().length);
+
+        // Lazy update: only re-render notifications if dropdown is open
+        if (document.getElementById('notifPanel')?.classList.contains('open')) {
+            renderNotifications();
+        }
+    }
+
+    function renderNotifications() {
+        const list = document.getElementById('notifList');
+        if (!list) return;
+        const c = course();
+        const days = Math.max(0, getDaysRemaining(state.examDates[currentCourse] || c.defaultExamDate));
+        const lowCount = c.chapters.filter((ch) => state.chapters[ch.docId]?.confidence === 'low').length;
+        const linkCount = c.chapters.reduce((s, ch) => s + getCombinedLinks(ch.docId).length, 0);
+
+        const items = [
+            { title: `${days} days until ${c.code} exam`, meta: 'Click the exam date pill to update your sitting.' },
+            { title: fbUser ? 'Account Synced' : 'Offline Local Mode', meta: fbUser ? `Signed in as ${fbUser.email}` : 'Sign in to sync notes & tracker across devices.' },
+            { title: `${lowCount} Low-confidence • ${linkCount} study link(s)`, meta: `Active course: ${c.code}` }
+        ];
+        list.innerHTML = items.map((n) => `<div class="dropdown-item" style="display:block; cursor:default">
+            <strong style="font-size:12.5px">${esc(n.title)}</strong>
+            <span class="dropdown-item-meta">${esc(n.meta)}</span>
+        </div>`).join('');
+    }
+
+    // ----------------------------------------------------------------------
+    // My Learning / Homepage View (shows Active vs Inactive courses clearly)
+    // ----------------------------------------------------------------------
+    function renderMyLearning() {
+        const container = document.getElementById('myLearningContent');
+        if (!container) return;
+
+        const stored = window.AppStore.getCurrentUser();
+        const userName = fbUser
+            ? (fbUser.displayName || (fbUser.email ? fbUser.email.split('@')[0] : 'ACCA Student'))
+            : (stored?.name || 'ACCA Student');
+
+        const activeList = Object.values(CATALOG).filter((c) => isCourseActive(c.id));
+        const inactiveList = Object.values(CATALOG).filter((c) => !isCourseActive(c.id));
+        const activeCh = activeList.flatMap((c) => c.chapters);
+        const totalBm = activeCh.filter((c) => state.chapters[c.docId]?.bookmarked).length;
+        const totalDone = activeCh.filter((c) => state.chapters[c.docId]?.completed || state.chapters[c.docId]?.confidence === 'high').length;
+        const hrs = Math.floor(totalStudyMinutes / 60);
+        const mins = totalStudyMinutes % 60;
+
+        const renderCard = (c, active) => {
+            const total = c.chapters.length || 1;
+            const done = c.chapters.filter((ch) => state.chapters[ch.docId]?.completed || state.chapters[ch.docId]?.confidence === 'high').length;
+            const pct = Math.round((done / total) * 100);
+            return `<article class="course-card ${active ? '' : 'inactive'}">
+                <div class="course-cover" style="background-image:url('${esc(c.coverImage)}')">
+                    <div class="course-cover-overlay">
+                        <span class="course-code-chip">${esc(c.code)}</span>
+                        <span class="course-status-chip ${active ? 'active' : 'inactive'}">${active ? 'Active' : 'Inactive'}</span>
+                    </div>
+                </div>
+                <div class="course-card-body">
+                    <div class="muted-text" style="font-size:11.5px; text-transform:uppercase; font-weight:700; letter-spacing:0.04em">${active ? 'Active Exam Course' : 'Inactive Course'}</div>
+                    <div class="course-card-title">${esc(c.sessionLabel)}</div>
+                    <div class="flex-row" style="justify-content:space-between; font-size:12px">
+                        <span class="muted-text">${c.chapters.length} modules</span>
+                        <strong>${active ? `${pct}% ready` : 'Inactive'}</strong>
+                    </div>
+                    <div class="progress-track" style="width:100%"><div class="progress-fill" style="width:${active ? pct : 0}%;${active ? '' : 'background:var(--border-strong)'}"></div></div>
+                    <div class="course-card-actions">
+                        <button type="button" class="btn-outline btn-full" data-ml-details="${esc(c.id)}">View Course Details</button>
+                        ${active
+                            ? `<button type="button" class="btn-primary btn-full" data-ml-study="${esc(c.id)}">Study ${esc(c.code)}</button>`
+                            : `<button type="button" class="btn-outline btn-full btn-disabled" disabled aria-disabled="true">Inactive</button>`}
+                        <button type="button" class="btn-ghost" style="font-size:11.5px;align-self:center;padding:3px 8px" data-ml-toggle="${esc(c.id)}">${active ? 'Mark as Inactive' : 'Activate Course'}</button>
+                    </div>
+                </div>
+            </article>`;
+        };
+
+        container.innerHTML = `
+            <div class="home-hero">
+                <div>
+                    <h2>Welcome back, ${esc(userName)}</h2>
+                    <p>Focus on your active course${activeList.length === 1 ? '' : 's'} below, or jump straight to your tools and study tracker.</p>
+                </div>
+                <div class="home-hero-actions">
+                    ${activeList.map((c, idx) => `<button type="button" class="${idx === 0 ? 'btn-primary' : 'home-hero-btn-ghost'}" data-ml-study="${esc(c.id)}">Study ${esc(c.code)}</button>`).join('')}
+                    <button type="button" class="home-hero-btn-ghost" id="homeQuickTools">Open Tools</button>
+                    <button type="button" class="home-hero-btn-ghost" id="homeQuickTracker">Study Tracker</button>
+                </div>
             </div>
-            <div class="sh-acc-header-right">
-              <i data-lucide="chevron-down" style="cursor: pointer;"></i>
+
+            <div class="stats-grid">
+                <div class="stat-card"><div class="stat-label">Active Courses</div><div class="stat-value">${activeList.length}</div></div>
+                <div class="stat-card"><div class="stat-label">Mastered / Completed</div><div class="stat-value high">${totalDone}</div></div>
+                <div class="stat-card"><div class="stat-label">Bookmarked Chapters</div><div class="stat-value">${totalBm}</div></div>
+                <div class="stat-card"><div class="stat-label">Total Study Time (AA)</div><div class="stat-value" id="homeStatTime">${hrs}h ${mins}m</div></div>
             </div>
-          </div>
-          <div class="sh-acc-body">
-            <div class="sh-notes-section" style="padding: 20px;">
-               ${finalHtml}
-               ${linksHtml}
-               ${editBtnHtml}
+
+            <h3 class="course-section-heading first">Active Courses <span class="course-status-chip active" style="font-size:10.5px">${activeList.length}</span></h3>
+            ${activeList.length
+                ? `<div class="courses-grid">${activeList.map((c) => renderCard(c, true)).join('')}</div>`
+                : `<div class="empty-placeholder">No active courses. Click <strong>Activate Course</strong> on any inactive course below.</div>`}
+
+            ${inactiveList.length
+                ? `<h3 class="course-section-heading">Inactive Courses <span class="inactive-tag">${inactiveList.length}</span></h3>
+                   <div class="courses-grid">${inactiveList.map((c) => renderCard(c, false)).join('')}</div>`
+                : ''}`;
+
+        document.getElementById('homeQuickTracker')?.addEventListener('click', () => switchView('tracker'));
+        document.getElementById('homeQuickTools')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const panel = document.getElementById('toolsPanel');
+            const btn = document.getElementById('toolsBtn');
+            closeAllDropdowns();
+            panel?.classList.add('open');
+            btn?.setAttribute('aria-expanded', 'true');
+            updateToolsStatus();
+        });
+
+        container.querySelectorAll('[data-ml-study]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                switchCourse(btn.getAttribute('data-ml-study'));
+                switchView('chapters');
+            });
+        });
+        container.querySelectorAll('[data-ml-details]').forEach((btn) => {
+            btn.addEventListener('click', () => openCourseDetailsModal(btn.getAttribute('data-ml-details')));
+        });
+        container.querySelectorAll('[data-ml-toggle]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const cid = btn.getAttribute('data-ml-toggle');
+                const nextActive = !isCourseActive(cid);
+                state.activeCourses = state.activeCourses || {};
+                state.activeCourses[cid] = nextActive;
+                if (!nextActive && currentCourse === cid) {
+                    currentCourse = firstActiveCourseId();
+                    window.AppStore.setActiveCourse(currentCourse);
+                }
+                persist();
+                updateCourseHeader();
+                renderMyLearning();
+                showToast(`${CATALOG[cid].code} marked as ${nextActive ? 'Active' : 'Inactive'}`);
+            });
+        });
+    }
+
+    function openCourseDetailsModal(courseId) {
+        const c = CATALOG[courseId];
+        if (!c) return;
+        document.getElementById('cdModalTitle').textContent = `${c.code} — ${c.name}`;
+        document.getElementById('cdModalBody').innerHTML = `
+            <p class="muted-text mb-16">${esc(c.overview)}</p>
+            <div class="stack-list">
+                <div class="item-card"><strong>Duration &amp; Pass Mark</strong><div class="muted-text mt-10">${esc(c.examFormat.duration)} • ${esc(c.examFormat.passMark)}</div></div>
+                <div class="item-card"><strong>Section A</strong><div class="muted-text mt-10">${esc(c.examFormat.sectionA)}</div></div>
+                ${c.examFormat.sectionB ? `<div class="item-card"><strong>Section B</strong><div class="muted-text mt-10">${esc(c.examFormat.sectionB)}</div></div>` : ''}
+                ${c.examFormat.sectionC ? `<div class="item-card"><strong>Section C</strong><div class="muted-text mt-10">${esc(c.examFormat.sectionC)}</div></div>` : ''}
+            </div>`;
+        const active = isCourseActive(courseId);
+        const startBtn = document.getElementById('cdStartBtn');
+        startBtn.textContent = active ? `Study ${c.code}` : 'Activate & Study';
+        startBtn.onclick = () => {
+            if (!active) {
+                state.activeCourses = state.activeCourses || {};
+                state.activeCourses[courseId] = true;
+                persist();
+            }
+            closeModal('courseDetailsModal');
+            switchCourse(courseId);
+            switchView('chapters');
+        };
+        openModal('courseDetailsModal');
+    }
+
+    // ----------------------------------------------------------------------
+    // Table of Contents Accordion View
+    // ----------------------------------------------------------------------
+    function getFilteredChapters() {
+        const f = document.getElementById('tocFilter')?.value || 'all';
+        return course().chapters.filter((ch) => {
+            const cs = state.chapters[ch.docId] || {};
+            if (f.startsWith('area-')) return ch.area === f.slice(5);
+            switch (f) {
+                case 'incomplete': return !cs.completed;
+                case 'completed': return Boolean(cs.completed);
+                case 'bookmarked': return Boolean(cs.bookmarked);
+                case 'with-links': return getCombinedLinks(ch.docId).length > 0;
+                case 'conf-low': return cs.confidence === 'low';
+                case 'conf-medium': return cs.confidence === 'medium';
+                case 'conf-high': return cs.confidence === 'high';
+                default: return true;
+            }
+        });
+    }
+
+    function renderToc() {
+        const container = document.getElementById('tocList');
+        if (!container) return;
+        const list = getFilteredChapters();
+        if (list.length === 0) {
+            container.innerHTML = `<div style="padding:28px; text-align:center" class="muted-text">No chapters match this filter. Switch back to <strong>All</strong>.</div>`;
+            return;
+        }
+        container.innerHTML = list.map((ch) => renderChapterRow(ch)).join('');
+        attachTocListeners(container);
+    }
+
+    function renderChapterRow(ch) {
+        const docId = ch.docId;
+        const cs = state.chapters[docId] || {};
+        const isOpen = expandedSet.has(docId);
+        const isFormOpen = openLinkFormSet.has(docId);
+        const links = getCombinedLinks(docId);
+        const rich = getChapterContent(docId);
+        const hasRichHtml = rich.notesHtml && rich.notesHtml.replace(/<[^>]*>/g, '').trim().length > 0;
+        const hlColor = selectedHlColor[docId] || 'yellow';
+
+        const areaTag = ch.area && ch.area !== 'Intro' ? `<span class="area-pill">${esc(currentCourse === 'aa' ? `Part ${ch.area}` : ch.area)}</span>` : '';
+        const confBadge = cs.confidence ? `<span class="conf-pill ${esc(cs.confidence)}">${esc(cs.confidence)}</span>` : '';
+        const linkBadge = links.length ? `<span class="meta-pill-info">${links.length} link${links.length > 1 ? 's' : ''}</span>` : '';
+        const bmIcon = cs.bookmarked ? `<span class="bookmark-flag" title="Bookmarked"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 2h12a1 1 0 0 1 1 1v19l-7-4-7 4V3a1 1 0 0 1 1-1z"/></svg></span>` : '';
+
+        const linksHtml = links.length
+            ? `<div class="material-list">${links.map((l) => `<div class="material-item">
+                <a class="material-link" href="${esc(safeUrl(l.url) || '#')}" target="_blank" rel="noopener noreferrer">
+                    <span class="material-type">${esc(l.type || 'Link')}</span>
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(l.title)}</span>
+                </a>
+                ${l.source === 'local'
+                    ? `<button type="button" class="btn-ghost btn-danger-ghost" data-del-link="${esc(l.id)}" data-ch="${esc(docId)}">Remove</button>`
+                    : `<span class="muted-text" style="font-size:10.5px">${l.source === 'cloud' ? 'Synced' : 'Kit'}</span>`}
+            </div>`).join('')}</div>`
+            : `<div class="empty-placeholder">No study links attached yet. Click <strong>+ Quick Link</strong> or <strong>Edit Rich Notes &amp; Links</strong>.</div>`;
+
+        const richPreviewHtml = hasRichHtml
+            ? `<div class="rich-notes-preview">${rich.notesTitle ? `<div style="font-weight:700; margin-bottom:6px">${esc(rich.notesTitle)}</div>` : ''}${sanitizeHtml(rich.notesHtml)}</div>`
+            : '';
+
+        const extraFormatBlock = docId === 'aa_before'
+            ? `<div class="stats-grid mt-12" style="margin-bottom:4px">
+                <div class="stat-card"><div class="stat-label">Duration</div><div style="font-weight:700;font-size:13.5px">${esc(CATALOG.aa.examFormat.duration)}</div></div>
+                <div class="stat-card"><div class="stat-label">Section A</div><div style="font-weight:600;font-size:12.5px">${esc(CATALOG.aa.examFormat.sectionA)}</div></div>
+                <div class="stat-card"><div class="stat-label">Section B</div><div style="font-weight:600;font-size:12.5px">${esc(CATALOG.aa.examFormat.sectionB)}</div></div>
+                <div class="stat-card"><div class="stat-label">Pass &amp; ISAs</div><div style="font-weight:600;font-size:12.5px">50% • ${esc(CATALOG.aa.examFormat.isasCutOff)}</div></div>
+            </div>`
+            : '';
+
+        const glossaryBlock = docId === 'aa_glossary'
+            ? `<div class="glossary-list">${GLOSSARY.map((g) => `<div class="glossary-card"><div class="glossary-term">${esc(g.term)}</div><div class="glossary-def">${esc(g.def)}</div></div>`).join('')}</div>`
+            : '';
+
+        const fcCount = currentCourse === 'aa' ? getAllFlashcards().filter((f) => f.chapterId === ch.id).length : 0;
+        const qzCount = currentCourse === 'aa' ? getAllQuizQuestions().filter((q) => q.chapterId === ch.id).length : 0;
+
+        return `<article class="chapter-row ${isOpen ? 'open' : ''} ${cs.completed ? 'completed' : ''}" id="row-${esc(docId)}">
+            <button type="button" class="chapter-trigger" data-toggle-ch="${esc(docId)}" aria-expanded="${isOpen}">
+                <span class="chapter-title-group">
+                    <span class="chapter-check-dot" aria-hidden="true"></span>
+                    <span class="chapter-title">${esc(ch.title)}</span>
+                </span>
+                <span class="chapter-meta-right">
+                    ${linkBadge}
+                    ${confBadge}
+                    ${bmIcon}
+                    ${areaTag}
+                    <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </span>
+            </button>
+            <div class="chapter-body">
+                <div class="chapter-top-grid">
+                    <div>
+                        <p class="chapter-summary">${esc(ch.summary)}</p>
+                        <div class="isa-chip-row">
+                            ${(ch.isas || []).map((i) => `<span class="isa-chip">${esc(i)}</span>`).join('')}
+                        </div>
+                    </div>
+                    <div class="chapter-controls">
+                        <label class="checkbox-label btn-outline" style="padding:5px 10px">
+                            <input type="checkbox" data-complete-ch="${esc(docId)}" ${cs.completed ? 'checked' : ''}>
+                            <span>Completed</span>
+                        </label>
+                        <button type="button" class="btn-outline" data-bookmark-ch="${esc(docId)}">${cs.bookmarked ? '★ Bookmarked' : '☆ Bookmark'}</button>
+                        <div class="conf-segmented">
+                            ${['low', 'medium', 'high'].map((lvl) => `<button type="button" class="conf-seg-btn ${cs.confidence === lvl ? `active-${lvl}` : ''}" data-conf-ch="${esc(docId)}" data-conf-val="${lvl}">${lvl[0].toUpperCase() + lvl.slice(1)}</button>`).join('')}
+                        </div>
+                    </div>
+                </div>
+
+                ${extraFormatBlock}
+
+                <div class="chapter-sections-grid">
+                    <div class="sub-card">
+                        <div class="sub-card-header">
+                            <span class="sub-card-title">Resources &amp; Links (${links.length})</span>
+                            <div class="flex-row" style="gap:6px">
+                                <button type="button" class="btn-outline" style="padding:4px 9px;font-size:11.5px" data-open-quill="${esc(docId)}">Edit Rich Notes &amp; Links</button>
+                                <button type="button" class="btn-outline" style="padding:4px 9px;font-size:11.5px" data-toggle-link-form="${esc(docId)}">${isFormOpen ? 'Cancel' : '+ Quick Link'}</button>
+                            </div>
+                        </div>
+                        ${linksHtml}
+                        <form class="inline-add-form ${isFormOpen ? 'open' : ''}" data-add-link-form="${esc(docId)}">
+                            <div class="inline-form-row">
+                                <input type="text" class="field-input" name="title" placeholder="Resource title" required>
+                                <select class="field-select" name="type">
+                                    <option value="Study Hub">Study Hub</option>
+                                    <option value="PDF">PDF</option>
+                                    <option value="Video">Video</option>
+                                    <option value="Notes">Notes</option>
+                                    <option value="Link">Link</option>
+                                </select>
+                            </div>
+                            <input type="text" class="field-input" name="url" placeholder="https://..." required>
+                            <div class="flex-row" style="justify-content:flex-end">
+                                <button type="submit" class="btn-primary" style="padding:6px 14px;font-size:12.5px">Save Link</button>
+                            </div>
+                        </form>
+                    </div>
+
+                    <div class="sub-card">
+                        <div class="sub-card-header">
+                            <span class="sub-card-title">Notes &amp; Highlights</span>
+                            <span class="muted-text" style="font-size:11px">Auto-saved</span>
+                        </div>
+                        ${richPreviewHtml}
+                        <textarea class="field-textarea" rows="3" placeholder="Quick scratch note for this chapter..." data-note-ch="${esc(docId)}">${esc(cs.note || '')}</textarea>
+                        <div class="highlight-add-row">
+                            <input type="text" class="field-input" style="flex:1;min-width:150px;padding:6px 10px;font-size:12.5px" placeholder="Save a key rule/quote as highlight..." id="hl-input-${esc(docId)}">
+                            <div class="color-dot-select" data-hl-colors="${esc(docId)}">
+                                ${['yellow', 'green', 'pink', 'blue'].map((col) => `<button type="button" class="color-dot-btn ${col} ${hlColor === col ? 'active' : ''}" data-hl-color="${col}" data-ch="${esc(docId)}" title="${col}"></button>`).join('')}
+                            </div>
+                            <button type="button" class="btn-outline" style="padding:5px 10px;font-size:12px" data-save-hl="${esc(docId)}">Highlight</button>
+                        </div>
+                    </div>
+                </div>
+
+                ${glossaryBlock}
+
+                ${(fcCount || qzCount) ? `<div class="flex-row mt-12">
+                    ${fcCount ? `<button type="button" class="btn-ghost" style="color:var(--acca-red)" data-jump-fc="${esc(ch.id)}">Practice ${fcCount} Flashcard${fcCount > 1 ? 's' : ''} →</button>` : ''}
+                    ${qzCount ? `<button type="button" class="btn-ghost" style="color:var(--acca-red)" data-jump-quiz="${esc(ch.id)}">Take ${qzCount} Quiz Question${qzCount > 1 ? 's' : ''} →</button>` : ''}
+                </div>` : ''}
             </div>
-          </div>
-        </div>
-      `;
-      container.insertAdjacentHTML('beforeend', html);
-    });
-    
-    if (window.lucide) {
-      window.lucide.createIcons();
+        </article>`;
     }
-    loadUserProgress();
-  }
-  
-  window.triggerEditNotes = function(chapterId) {
-     const data = window.chapterDataCache[chapterId];
-     if (data) {
-        openNotesModal(chapterId, data.htmlContent, data.localLinks, data.localTitle);
-     }
-  };
-  
-  // --- Global State ---
-  let currentUserIsAdmin = false;
-  let currentSessionId = null;
-  
-  // --- Time Tracking ---
-  let studyTimerInterval = null;
-  let totalStudyMinutes = 0;
-  
-  function startStudyTimer() {
-    if (studyTimerInterval) clearInterval(studyTimerInterval);
-    
-    db.collection("users").doc(auth.currentUser.uid).collection("analytics").doc("time").get().then(doc => {
-      if (doc.exists) {
-        totalStudyMinutes = doc.data().totalMinutes || 0;
-        updateTimeUI();
-      }
-    });
 
-    studyTimerInterval = setInterval(() => {
-      totalStudyMinutes++;
-      updateTimeUI();
-      db.collection("users").doc(auth.currentUser.uid).collection("analytics").doc("time").set({
-        totalMinutes: totalStudyMinutes,
-        lastActive: firebase.firestore.FieldValue.serverTimestamp()
-      }, { merge: true });
-
-      // Update current session duration
-      if (currentSessionId) {
-        db.collection("users").doc(auth.currentUser.uid).collection("sessions").doc(currentSessionId).update({
-          durationMinutes: firebase.firestore.FieldValue.increment(1)
-        }).catch(() => {});
-      }
-    }, 60000);
-  }
-  
-  function stopStudyTimer() {
-    if (studyTimerInterval) {
-      clearInterval(studyTimerInterval);
-      studyTimerInterval = null;
-    }
-  }
-
-  function updateTimeUI() {
-    const timeEl = document.getElementById('stat-time');
-    if (timeEl) {
-      const hrs = Math.floor(totalStudyMinutes / 60);
-      const mins = totalStudyMinutes % 60;
-      timeEl.textContent = `${hrs}h ${mins}m`;
-    }
-  }
-
-  // --- Auth State Observer ---
-  auth.onAuthStateChanged(async (user) => {
-    if (user) {
-      if (user.email && (user.email.toLowerCase().trim() === 'abhishekoac10@gmail.com' || user.email.toLowerCase().includes('abhishek') || localStorage.getItem('hub_admin_mode') === 'true')) {
-        currentUserIsAdmin = true;
-      } else {
-        currentUserIsAdmin = true; // Enable note editing so user can add notes and links
-      }
-      
-      // Setup session tracking
-      if (!currentSessionId) {
-        currentSessionId = Date.now().toString();
-        const dateStr = new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD
-        db.collection("users").doc(user.uid).collection("sessions").doc(currentSessionId).set({
-          sessionId: currentSessionId,
-          loginTime: firebase.firestore.FieldValue.serverTimestamp(),
-          logoutTime: null,
-          durationMinutes: 0,
-          date: dateStr
-        }, { merge: true }).catch(console.error);
-      }
-      
-      updateDashboardData(); // Update user profile name and email
-      renderChapters();
-      showScreen('mylearning');
-      startStudyTimer();
-    } else {
-      currentUserIsAdmin = false;
-      currentSessionId = null;
-      showScreen('login');
-      stopStudyTimer();
-    }
-    
-    // Hide Splash Screen
-    setTimeout(() => {
-      const splash = document.getElementById('splash-screen');
-      if (splash) {
-        splash.style.opacity = '0';
-        splash.style.visibility = 'hidden';
-        setTimeout(() => splash.style.display = 'none', 500); // Fully hide after fade
-        sessionStorage.setItem('splashShown', 'true');
-      }
-    }, 1000);
-  });
-
-
-  // --- Login Form Logic ---
-  function validateForm() {
-    if (usernameInput.value.trim() !== '' && passwordInput.value.trim() !== '') {
-      loginBtn.disabled = false;
-      loginBtn.classList.add('active');
-    } else {
-      loginBtn.disabled = true;
-      loginBtn.classList.remove('active');
-    }
-  }
-
-  usernameInput.addEventListener('input', validateForm);
-  passwordInput.addEventListener('input', validateForm);
-
-  document.addEventListener('click', (e) => {
-    const toggleIcon = e.target.closest('#toggle-password');
-    if (toggleIcon) {
-      const type = passwordInput.getAttribute('type') === 'password' ? 'text' : 'password';
-      passwordInput.setAttribute('type', type);
-      
-      if (type === 'text') {
-        toggleIcon.setAttribute('data-lucide', 'eye-off');
-      } else {
-        toggleIcon.setAttribute('data-lucide', 'eye');
-      }
-      lucide.createIcons();
-    }
-  });
-
-  loginForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const email = usernameInput.value.trim();
-    const pass = passwordInput.value.trim();
-    
-    if (email && pass) {
-      try {
-        loginBtn.textContent = 'Signing in...';
-        loginBtn.disabled = true;
-        await auth.signInWithEmailAndPassword(email, pass);
-        // onAuthStateChanged will handle navigation
-      } catch (error) {
-        alert("Invalid credentials. Please try again or create an account.");
-        console.error(error);
-      } finally {
-        loginBtn.textContent = 'Sign in';
-        loginBtn.disabled = false;
-      }
-    }
-  });
-
-  window.signOutUser = async function() {
-    try {
-      if (auth.currentUser && currentSessionId) {
-        await db.collection("users").doc(auth.currentUser.uid).collection("sessions").doc(currentSessionId).update({
-          logoutTime: firebase.firestore.FieldValue.serverTimestamp()
-        }).catch(console.error);
-        currentSessionId = null;
-      }
-    } catch (err) {
-      console.error("Error updating session on logout:", err);
-    }
-    try {
-      await auth.signOut();
-    } catch (error) {
-      console.error("Sign out error:", error);
-      alert("Error signing out: " + error.message);
-    }
-  };
-
-  if (navLogout) {
-    navLogout.addEventListener('click', (e) => {
-      e.preventDefault();
-      window.signOutUser();
-    });
-  }
-
-  // --- Auth Navigation ---
-  if (linkCreateAccount) {
-    linkCreateAccount.addEventListener('click', (e) => {
-      e.preventDefault();
-      showScreen('register');
-    });
-  }
-  if (linkForgotPassword) {
-    linkForgotPassword.addEventListener('click', (e) => {
-      e.preventDefault();
-      showScreen('forgot');
-    });
-  }
-  if (linkBackLogin1) {
-    linkBackLogin1.addEventListener('click', (e) => {
-      e.preventDefault();
-      showScreen('login');
-    });
-  }
-  if (linkBackLogin2) {
-    linkBackLogin2.addEventListener('click', (e) => {
-      e.preventDefault();
-      showScreen('login');
-    });
-  }
-  function validateRegisterForm() { if (registerBtn && regEmailInput && regPasswordInput && regConfirmInput) { registerBtn.disabled = !(regEmailInput.value.trim() !== '' && regPasswordInput.value.trim() !== '' && regConfirmInput.value.trim() !== ''); } }
-  if (regEmailInput) regEmailInput.addEventListener('input', validateRegisterForm);
-  if (regPasswordInput) regPasswordInput.addEventListener('input', validateRegisterForm);
-  if (regConfirmInput) regConfirmInput.addEventListener('input', validateRegisterForm);
-
-  registerForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    if (regPasswordInput.value !== regConfirmInput.value) {
-      alert("Passwords do not match!");
-      return;
-    }
-    const email = regEmailInput.value.trim();
-    const password = regPasswordInput.value.trim();
-    const displayName = regNameInput ? regNameInput.value.trim() : email.split('@')[0];
-    
-    const selectedCourses = [];
-    if (regCourseAcca && regCourseAcca.checked) selectedCourses.push('acca');
-    if (regCourseCseb && regCourseCseb.checked) selectedCourses.push('cseb');
-    if (selectedCourses.length === 0) {
-       alert("Please select at least one course to enroll in.");
-       return;
-    }
-    
-    try {
-      registerBtn.textContent = 'Creating...';
-      registerBtn.disabled = true;
-      
-      // Create Auth User
-      const userCredential = await auth.createUserWithEmailAndPassword(email, password);
-      const user = userCredential.user;
-      
-      // Update Profile Name
-      await user.updateProfile({ displayName: displayName });
-      
-      // Initialize Profile Document
-      await db.collection('users').doc(user.uid).set({
-        email: user.email,
-        displayName: displayName,
-        enrolledCourses: selectedCourses,
-        createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-        history: [],
-        topics: {}
-      });
-      
-      alert('Registration successful! Please log in.');
-      showScreen('login');
-      registerForm.reset();
-    } catch (error) {
-      console.error(error);
-      alert('Registration Failed: ' + error.message);
-    } finally {
-      if (registerBtn) {
-        registerBtn.textContent = 'Create Account';
-        registerBtn.disabled = false;
-      }
-    }
-  });
-
-  if (forgotForm) {
-    forgotForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const email = forgotEmailInput ? forgotEmailInput.value.trim() : '';
-      if (!email) {
-        alert('Please enter your registered email.');
-        return;
-      }
-      try {
-        if (forgotBtn) {
-          forgotBtn.textContent = 'Sending...';
-          forgotBtn.disabled = true;
+    function updateSingleRow(docId) {
+        const ch = course().chapters.find((c) => c.docId === docId);
+        const existing = document.getElementById(`row-${docId}`);
+        if (!ch || !existing) return;
+        const tpl = document.createElement('template');
+        tpl.innerHTML = renderChapterRow(ch);
+        const next = tpl.content.firstElementChild;
+        if (next) {
+            existing.replaceWith(next);
+            attachTocListeners(next);
         }
-        await auth.sendPasswordResetEmail(email);
-        alert('Password reset email sent! Please check your inbox.');
-        showScreen('login');
-        forgotForm.reset();
-      } catch (err) {
-        console.error(err);
-        alert('Reset Failed: ' + err.message);
-      } finally {
-        if (forgotBtn) {
-          forgotBtn.textContent = 'Send Reset Link';
-          forgotBtn.disabled = false;
-        }
-      }
-    });
-  }
+    }
 
-  // --- Profile Name Edit Logic ---
-  const editNameBtn = document.getElementById('edit-name-btn');
-  const profileNameEdit = document.getElementById('profile-name-edit');
-  const saveNameBtn = document.getElementById('save-name-btn');
-  const profileNameInput = document.getElementById('profile-name-input');
+    function toggleRowInPlace(docId) {
+        const row = document.getElementById(`row-${docId}`);
+        if (!row) { renderToc(); return; }
+        const willOpen = !expandedSet.has(docId);
+        if (willOpen) expandedSet.add(docId);
+        else expandedSet.delete(docId);
+        row.classList.toggle('open', willOpen);
+        row.querySelector('[data-toggle-ch]')?.setAttribute('aria-expanded', String(willOpen));
+    }
 
-  if (editNameBtn && profileNameEdit) {
-    editNameBtn.addEventListener('click', () => {
-      profileNameEdit.classList.toggle('hidden');
-      if (!profileNameEdit.classList.contains('hidden') && profileNameInput) {
-        profileNameInput.focus();
-      }
-    });
-  }
+    function attachTocListeners(root) {
+        root.querySelectorAll('[data-toggle-ch]').forEach((btn) => {
+            btn.addEventListener('click', () => toggleRowInPlace(btn.getAttribute('data-toggle-ch')));
+        });
+        root.querySelectorAll('[data-complete-ch]').forEach((chk) => {
+            chk.addEventListener('change', () => {
+                const id = chk.getAttribute('data-complete-ch');
+                getChapterState(id).completed = chk.checked;
+                persist();
+                saveChapterProgressCloud(id, { completed: chk.checked });
+                updateSingleRow(id);
+            });
+        });
+        root.querySelectorAll('[data-bookmark-ch]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const id = btn.getAttribute('data-bookmark-ch');
+                const cs = getChapterState(id);
+                cs.bookmarked = !cs.bookmarked;
+                persist();
+                saveChapterProgressCloud(id, { bookmarked: cs.bookmarked });
+                showToast(cs.bookmarked ? 'Chapter bookmarked' : 'Bookmark removed');
+                updateSingleRow(id);
+            });
+        });
+        root.querySelectorAll('[data-conf-ch]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const id = btn.getAttribute('data-conf-ch');
+                const val = btn.getAttribute('data-conf-val');
+                const cs = getChapterState(id);
+                cs.confidence = cs.confidence === val ? '' : val;
+                persist();
+                saveChapterProgressCloud(id, { confidence: cs.confidence });
+                updateSingleRow(id);
+            });
+        });
+        root.querySelectorAll('[data-open-quill]').forEach((btn) => {
+            btn.addEventListener('click', () => openNotesModal(btn.getAttribute('data-open-quill')));
+        });
+        root.querySelectorAll('[data-toggle-link-form]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const id = btn.getAttribute('data-toggle-link-form');
+                if (openLinkFormSet.has(id)) openLinkFormSet.delete(id);
+                else openLinkFormSet.add(id);
+                updateSingleRow(id);
+            });
+        });
+        root.querySelectorAll('[data-add-link-form]').forEach((form) => {
+            form.addEventListener('submit', (e) => {
+                e.preventDefault();
+                const id = form.getAttribute('data-add-link-form');
+                const title = form.title.value.trim();
+                const type = form.type.value;
+                const url = safeUrl(form.url.value);
+                if (!title || !url) { showToast('Please enter a valid title and URL.'); return; }
+                getChapterState(id).links.push({ id: uid('lnk'), title, type, url });
+                openLinkFormSet.delete(id);
+                persist();
+                showToast('Study link saved');
+                updateSingleRow(id);
+            });
+        });
+        root.querySelectorAll('[data-del-link]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const chId = btn.getAttribute('data-ch');
+                const cs = getChapterState(chId);
+                cs.links = cs.links.filter((l) => l.id !== btn.getAttribute('data-del-link'));
+                persist();
+                updateSingleRow(chId);
+            });
+        });
+        root.querySelectorAll('[data-note-ch]').forEach((ta) => {
+            ta.addEventListener('input', () => {
+                const id = ta.getAttribute('data-note-ch');
+                getChapterState(id).note = ta.value;
+                persist(false); // debounced write & count refresh
+            });
+        });
+        root.querySelectorAll('[data-hl-color]').forEach((dot) => {
+            dot.addEventListener('click', () => {
+                const chId = dot.getAttribute('data-ch');
+                const col = dot.getAttribute('data-hl-color');
+                selectedHlColor[chId] = col;
+                root.querySelectorAll(`[data-hl-colors="${chId}"] .color-dot-btn`).forEach((b) => {
+                    b.classList.toggle('active', b.getAttribute('data-hl-color') === col);
+                });
+            });
+        });
+        root.querySelectorAll('[data-save-hl]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const docId = btn.getAttribute('data-save-hl');
+                const input = document.getElementById(`hl-input-${docId}`);
+                const text = input ? input.value.trim() : '';
+                if (!text) { showToast('Type a key sentence or rule first.'); return; }
+                state.highlights.unshift({
+                    id: uid('hl'),
+                    chapterId: docId,
+                    courseId: currentCourse,
+                    text,
+                    color: selectedHlColor[docId] || 'yellow',
+                    createdAt: new Date().toISOString()
+                });
+                input.value = '';
+                persist();
+                showToast('Saved to Highlights tab');
+            });
+        });
+        root.querySelectorAll('[data-jump-fc]').forEach((btn) => {
+            btn.addEventListener('click', () => { fcFilter = btn.getAttribute('data-jump-fc'); fcIndex = 0; fcFlipped = false; fcDeckOrder = null; switchView('flashcards'); });
+        });
+        root.querySelectorAll('[data-jump-quiz]').forEach((btn) => {
+            btn.addEventListener('click', () => { quizFilter = btn.getAttribute('data-jump-quiz'); quizIndex = 0; quizShowSummary = false; switchView('quizzes'); });
+        });
+    }
 
-  if (saveNameBtn && profileNameInput) {
-    saveNameBtn.addEventListener('click', async () => {
-      const newName = profileNameInput.value.trim();
-      if (!newName) return alert("Please enter your name.");
-      if (!auth.currentUser) return;
-      
-      saveNameBtn.textContent = "Saving...";
-      saveNameBtn.disabled = true;
-      try {
-        await auth.currentUser.updateProfile({ displayName: newName });
-        await db.collection('users').doc(auth.currentUser.uid).update({ displayName: newName });
-        
-        const profileNameDisplay = document.getElementById('profile-name-display');
-        const userDisplayName = document.getElementById('user-display-name');
-        const profileAvatar = document.getElementById('profile-avatar');
-        
-        if (profileNameDisplay) profileNameDisplay.textContent = newName;
-        if (userDisplayName) userDisplayName.textContent = newName;
-        if (profileAvatar) {
-          const initials = newName.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase();
-          profileAvatar.textContent = initials || 'U';
-        }
-        
-        profileNameEdit.classList.add('hidden');
-      } catch (err) {
-        console.error("Failed to update profile name:", err);
-        alert("Failed to update name: " + err.message);
-      } finally {
-        saveNameBtn.textContent = "Save Changes";
-        saveNameBtn.disabled = false;
-      }
-    });
-  }
-
-  // --- Scratchpad Persistence ---
-  const scratchpadTextarea = document.getElementById('scratchpad-textarea');
-  if (scratchpadTextarea) {
-    scratchpadTextarea.value = localStorage.getItem('acca_scratchpad_notes') || '';
-    scratchpadTextarea.addEventListener('input', () => {
-      localStorage.setItem('acca_scratchpad_notes', scratchpadTextarea.value);
-    });
-  }
-
-  // --- Study Tracker Logic ---
-  let trackerData = [];
-  let trackerSortCol = 'date';
-  let trackerSortAsc = false;
-
-  window.toggleTracker = function() {
-    try {
-      const trackerTab = document.getElementById('tab-tracker');
-      const profileTab = document.getElementById('tab-profile');
-      const qbTab = document.getElementById('tab-qb');
-      const plannerTab = document.getElementById('tab-planner');
-      const contentWrapper = document.getElementById('sh-content-wrapper');
-      
-      if (!trackerTab) { alert('Tracker tab not found in DOM'); return; }
-      
-      const isVisible = trackerTab.style.display === 'block';
-      
-      if (!isVisible) {
-        document.querySelectorAll('.sh-nav li').forEach(li => li.classList.remove('active'));
-        const navTr = document.getElementById('nav-tracker');
-        if (navTr) navTr.classList.add('active');
-      } else {
-        const navCh = document.getElementById('nav-chapters');
-        if(navCh) navCh.classList.add('active');
-      }
-      
-      if (isVisible) {
-        trackerTab.classList.add('hidden');
-        trackerTab.style.display = 'none';
-        if (contentWrapper) {
-          contentWrapper.classList.remove('hidden');
-          contentWrapper.style.display = 'block';
-          contentWrapper.style.opacity = '1';
-          contentWrapper.style.visibility = 'visible';
-        }
-      } else {
-        if (contentWrapper) { contentWrapper.classList.add('hidden'); contentWrapper.style.display = 'none'; }
-        if (qbTab) { qbTab.classList.add('hidden'); qbTab.style.display = 'none'; }
-        if (profileTab) { profileTab.classList.add('hidden'); profileTab.style.display = 'none'; }
-        if (plannerTab) { plannerTab.classList.add('hidden'); plannerTab.style.display = 'none'; }
-        const examTab = document.getElementById('tab-examchart');
-        if (examTab) { examTab.classList.add('hidden'); examTab.style.display = 'none'; }
-        
-        trackerTab.classList.remove('hidden');
-        trackerTab.style.display = 'block';
-        trackerTab.style.opacity = '1';
-        trackerTab.style.visibility = 'visible';
-        
-        const subjectEl = document.getElementById('track-subject');
-        if (subjectEl) subjectEl.value = currentCourse === 'acca' ? 'Financial Reporting (FR)' : 'Kerala Co-operative Service Examination Board (CSEB)';
-        
-        const chapterEl = document.getElementById('track-chapter');
-        if (chapterEl && typeof courseStructure !== 'undefined' && courseStructure[currentCourse]) {
-            chapterEl.innerHTML = '<option value="">Select Chapter</option>';
-            courseStructure[currentCourse].forEach(ch => {
-                chapterEl.innerHTML += '<option value="' + ch + '">' + ch + '</option>';
+    // ----------------------------------------------------------------------
+    // Quill Rich Text Notes & Links Modal (synced to Firestore course_content)
+    // ----------------------------------------------------------------------
+    function ensureQuill() {
+        if (!quill && window.Quill && document.getElementById('quillEditor')) {
+            quill = new Quill('#quillEditor', {
+                theme: 'snow',
+                placeholder: 'Write formatted study notes here...',
+                modules: {
+                    toolbar: [
+                        [{ header: [1, 2, 3, false] }],
+                        ['bold', 'italic', 'underline', 'strike'],
+                        [{ color: [] }, { background: [] }],
+                        [{ list: 'ordered' }, { list: 'bullet' }],
+                        ['clean']
+                    ]
+                }
             });
         }
-        
-        const dateInput = document.getElementById('track-date');
-        if (dateInput && !dateInput.value) {
-           const d = new Date();
-           dateInput.value = d.toISOString().split('T')[0];
+    }
+
+    function openNotesModal(docId) {
+        const ch = chapterById(docId);
+        editingDocId = docId;
+        editingLinkIdx = -1;
+        const content = getChapterContent(docId);
+        editingLinks = content.links.map((l) => ({ ...l }));
+
+        document.getElementById('notesModalTitle').textContent = `Edit Notes — ${ch ? ch.title : docId}`;
+        document.getElementById('notesModalCustomTitle').value = content.notesTitle || '';
+        ensureQuill();
+        if (quill && quill.root) {
+            quill.root.innerHTML = sanitizeHtml(content.notesHtml || '');
         }
-        
-        window.loadTrackerData();
-      }
-    } catch(err) {
-      alert('Toggle Tracker Error: ' + err.message);
+        document.getElementById('modalLinkTitle').value = '';
+        document.getElementById('modalLinkUrl').value = '';
+        document.getElementById('addModalLinkBtn').textContent = 'Add Link';
+        renderModalLinksList();
+        openModal('notesModal');
     }
-  };
 
-  window.submitTracker = async function(e) {
-    e.preventDefault();
-    if (!auth.currentUser) return;
-    
-    const btn = document.getElementById('track-submit-btn');
-    btn.textContent = 'Saving...';
-    btn.disabled = true;
-    
-    const data = {
-      subject: document.getElementById('track-subject').value,
-      chapter: document.getElementById('track-chapter').value,
-      source: document.getElementById('track-source').value,
-      section: document.getElementById('track-section').value,
-      qty: document.getElementById('track-qty').value.trim(),
-      timeMins: parseInt(document.getElementById('track-time').value, 10),
-      dateStr: document.getElementById('track-date').value,
-      timestamp: firebase.firestore.FieldValue.serverTimestamp()
-    };
-    
-    try {
-      await db.collection('users').doc(auth.currentUser.uid).collection('studyTracker').add(data);
-      document.getElementById('tracker-form').reset();
-      document.getElementById('track-date').valueAsDate = new Date();
-      if (window.currentCourse) {
-         document.getElementById('track-subject').value = window.currentCourse.title || window.currentCourse.id || '';
-      }
-      await window.loadTrackerData();
-    } catch (err) {
-      console.error("Error saving tracker entry", err);
-      alert("Failed to save entry: " + err.message);
-    } finally {
-      btn.textContent = 'Log Session';
-      btn.disabled = false;
+    function renderModalLinksList() {
+        const box = document.getElementById('modalLinksList');
+        if (!box) return;
+        if (!editingLinks.length) {
+            box.innerHTML = `<div class="empty-placeholder">No resource links added yet.</div>`;
+            return;
+        }
+        box.innerHTML = editingLinks.map((l, idx) => `<div class="material-item">
+            <a class="material-link" href="${esc(safeUrl(l.url) || '#')}" target="_blank" rel="noopener noreferrer">
+                <span class="material-type">Link</span>
+                <span>${esc(l.title)}</span>
+            </a>
+            <div class="flex-row" style="gap:4px">
+                ${idx > 0 ? `<button type="button" class="btn-ghost" data-ml-up="${idx}" title="Move up">↑</button>` : ''}
+                ${idx < editingLinks.length - 1 ? `<button type="button" class="btn-ghost" data-ml-dn="${idx}" title="Move down">↓</button>` : ''}
+                <button type="button" class="btn-ghost" data-ml-edit="${idx}">Edit</button>
+                <button type="button" class="btn-ghost btn-danger-ghost" data-ml-del="${idx}">Del</button>
+            </div>
+        </div>`).join('');
+
+        box.querySelectorAll('[data-ml-up]').forEach((b) => b.addEventListener('click', () => {
+            const i = Number(b.getAttribute('data-ml-up'));
+            [editingLinks[i - 1], editingLinks[i]] = [editingLinks[i], editingLinks[i - 1]];
+            renderModalLinksList();
+        }));
+        box.querySelectorAll('[data-ml-dn]').forEach((b) => b.addEventListener('click', () => {
+            const i = Number(b.getAttribute('data-ml-dn'));
+            [editingLinks[i + 1], editingLinks[i]] = [editingLinks[i], editingLinks[i + 1]];
+            renderModalLinksList();
+        }));
+        box.querySelectorAll('[data-ml-edit]').forEach((b) => b.addEventListener('click', () => {
+            const i = Number(b.getAttribute('data-ml-edit'));
+            editingLinkIdx = i;
+            document.getElementById('modalLinkTitle').value = editingLinks[i].title;
+            document.getElementById('modalLinkUrl').value = editingLinks[i].url;
+            document.getElementById('addModalLinkBtn').textContent = 'Update Link';
+        }));
+        box.querySelectorAll('[data-ml-del]').forEach((b) => b.addEventListener('click', () => {
+            const i = Number(b.getAttribute('data-ml-del'));
+            editingLinks.splice(i, 1);
+            if (editingLinkIdx === i) { editingLinkIdx = -1; document.getElementById('addModalLinkBtn').textContent = 'Add Link'; }
+            renderModalLinksList();
+        }));
     }
-  };
 
-  window.loadTrackerData = async function() {
-    const tbody = document.getElementById('tracker-table-body');
-    if (!auth.currentUser || !tbody) return;
-    
-    try {
-      const snap = await db.collection('users').doc(auth.currentUser.uid).collection('studyTracker').get();
-      trackerData = [];
-      snap.forEach(doc => {
-        trackerData.push({ id: doc.id, ...doc.data() });
-      });
-      
-      window.renderTrackerTable();
-    } catch (err) {
-      console.error("Error loading tracker data", err);
-      tbody.innerHTML = `<tr><td colspan="8" style="color: var(--conf-red); text-align: center; padding: 20px;">Failed to load data: ${err.message}</td></tr>`;
+    async function saveNotesModal() {
+        if (!editingDocId) return;
+        const btn = document.getElementById('saveNotesModalBtn');
+        const notesHtml = quill && quill.root ? sanitizeHtml(quill.root.innerHTML) : '';
+        const notesTitle = document.getElementById('notesModalCustomTitle').value.trim();
+        const links = [...editingLinks];
+
+        btn.disabled = true;
+        btn.textContent = 'Saving...';
+        setSyncStatus('syncing');
+
+        cloudContentCache[editingDocId] = { notesHtml, notesTitle, links };
+        localNotesCache[editingDocId] = { notesHtml, notesTitle, links, updatedAt: Date.now() };
+        try {
+            localStorage.setItem('local_notes_' + editingDocId, JSON.stringify(localNotesCache[editingDocId]));
+        } catch {}
+
+        if (db && fbUser) {
+            try {
+                await Promise.race([
+                    db.collection('course_content').doc(editingDocId).set({
+                        notesHtml, notesTitle, links,
+                        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                    }, { merge: true }),
+                    new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 6000))
+                ]);
+                showToast('Notes & links saved');
+            } catch {
+                showToast('Saved locally (will sync when online)');
+            }
+        } else {
+            showToast('Notes & links saved locally');
+        }
+
+        setSyncStatus('synced');
+        btn.disabled = false;
+        btn.textContent = 'Save Changes';
+        closeModal('notesModal');
+        updateCountsAndProgress();
+        if (document.getElementById(`row-${editingDocId}`)) updateSingleRow(editingDocId);
+        else renderToc();
     }
-  };
 
-  window.sortTracker = function(col) {
-    if (trackerSortCol === col) {
-      trackerSortAsc = !trackerSortAsc;
-    } else {
-      trackerSortCol = col;
-      trackerSortAsc = true;
+    // ----------------------------------------------------------------------
+    // Confidence, Notes, Bookmarks, Highlights Tabs
+    // ----------------------------------------------------------------------
+    function renderConfidenceTab() {
+        const box = document.getElementById('confidenceContent');
+        if (!box) return;
+        const list = course().chapters;
+        const counts = { high: 0, medium: 0, low: 0, unset: 0 };
+        list.forEach((c) => {
+            const cf = state.chapters[c.docId]?.confidence;
+            if (cf === 'high' || cf === 'medium' || cf === 'low') counts[cf]++;
+            else counts.unset++;
+        });
+        const total = list.length || 1;
+        box.innerHTML = `
+            <div class="stats-grid">
+                <div class="stat-card"><div class="stat-label">High Confidence</div><div class="stat-value high">${counts.high}</div></div>
+                <div class="stat-card"><div class="stat-label">Medium Confidence</div><div class="stat-value med">${counts.medium}</div></div>
+                <div class="stat-card"><div class="stat-label">Low Confidence</div><div class="stat-value low">${counts.low}</div></div>
+                <div class="stat-card"><div class="stat-label">Not Yet Rated</div><div class="stat-value">${counts.unset}</div></div>
+            </div>
+            <div class="dist-bar">
+                <div class="dist-seg high" style="width:${(counts.high / total) * 100}%"></div>
+                <div class="dist-seg med" style="width:${(counts.medium / total) * 100}%"></div>
+                <div class="dist-seg low" style="width:${(counts.low / total) * 100}%"></div>
+            </div>
+            <div style="overflow-x:auto"><table class="data-table">
+                <thead><tr><th>Chapter</th><th>Status</th><th>Confidence Level</th></tr></thead>
+                <tbody>${list.map((c) => {
+                    const cs = state.chapters[c.docId] || {};
+                    return `<tr>
+                        <td><button type="button" class="text-link-btn" style="font-weight:600;color:var(--text-primary);text-align:left" data-open-ch="${esc(c.docId)}">${esc(c.title)}</button></td>
+                        <td>${cs.completed ? '<span class="conf-pill high">Completed</span>' : '<span class="muted-text">In progress</span>'}</td>
+                        <td><div class="conf-segmented">${['low', 'medium', 'high'].map((lvl) => `<button type="button" class="conf-seg-btn ${cs.confidence === lvl ? `active-${lvl}` : ''}" data-tc="${esc(c.docId)}" data-val="${lvl}">${lvl[0].toUpperCase() + lvl.slice(1)}</button>`).join('')}</div></td>
+                    </tr>`;
+                }).join('')}</tbody>
+            </table></div>`;
+
+        box.querySelectorAll('[data-open-ch]').forEach((b) => b.addEventListener('click', () => jumpToChapter(b.getAttribute('data-open-ch'))));
+        box.querySelectorAll('[data-tc]').forEach((b) => b.addEventListener('click', () => {
+            const id = b.getAttribute('data-tc');
+            const val = b.getAttribute('data-val');
+            const cs = getChapterState(id);
+            cs.confidence = cs.confidence === val ? '' : val;
+            persist();
+            saveChapterProgressCloud(id, { confidence: cs.confidence });
+            renderConfidenceTab();
+        }));
     }
-    window.renderTrackerTable();
-  };
-  
-  window.searchTracker = function() {
-    window.renderTrackerTable();
-  };
 
-  window.renderTrackerTable = function() {
-    const tbody = document.getElementById('tracker-table-body');
-    if (!tbody) return;
-    
-    const query = (document.getElementById('track-search').value || '').toLowerCase();
-    
-    const d = new Date();
-    const pad = (n) => (n < 10 ? '0' + n : n);
-    const todayStr = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
-    
-    const isSpecificSearch = query && (query.length > 3 || /\d/.test(query));
+    function renderNotesTab() {
+        const box = document.getElementById('notesContent');
+        if (!box) return;
+        const list = course().chapters.filter((c) => {
+            const q = (state.chapters[c.docId]?.note || '').trim();
+            const r = getChapterContent(c.docId).notesHtml.replace(/<[^>]*>/g, '').trim();
+            return q.length > 0 || r.length > 0;
+        });
+        if (!list.length) {
+            box.innerHTML = `<div class="empty-placeholder" style="padding:36px">No notes saved yet for <strong>${esc(course().code)}</strong>. Expand any chapter to add quick or rich Quill notes.</div>`;
+            return;
+        }
+        box.innerHTML = `<div class="stack-list">${list.map((c) => {
+            const rich = getChapterContent(c.docId);
+            const hasRich = rich.notesHtml.replace(/<[^>]*>/g, '').trim().length > 0;
+            const hasQuick = (state.chapters[c.docId]?.note || '').trim().length > 0;
+            return `<div class="item-card">
+                <div class="item-card-header">
+                    <button type="button" class="item-card-title" style="color:var(--acca-red);text-align:left" data-open-ch="${esc(c.docId)}">${esc(c.title)}</button>
+                    <div class="flex-row" style="gap:6px">
+                        <button type="button" class="btn-outline" data-quill-from-tab="${esc(c.docId)}">Edit Rich Notes</button>
+                        ${hasQuick ? `<button type="button" class="btn-ghost btn-danger-ghost" data-clear-qnote="${esc(c.docId)}">Clear Quick Note</button>` : ''}
+                    </div>
+                </div>
+                ${hasRich ? `<div class="rich-notes-preview">${sanitizeHtml(rich.notesHtml)}</div>` : ''}
+                ${hasQuick ? `<p style="font-size:13px">${esc(state.chapters[c.docId].note)}</p>` : ''}
+            </div>`;
+        }).join('')}</div>`;
+        box.querySelectorAll('[data-open-ch]').forEach((b) => b.addEventListener('click', () => jumpToChapter(b.getAttribute('data-open-ch'))));
+        box.querySelectorAll('[data-quill-from-tab]').forEach((b) => b.addEventListener('click', () => openNotesModal(b.getAttribute('data-quill-from-tab'))));
+        box.querySelectorAll('[data-clear-qnote]').forEach((b) => b.addEventListener('click', () => {
+            getChapterState(b.getAttribute('data-clear-qnote')).note = '';
+            persist();
+            renderNotesTab();
+            showToast('Quick note cleared');
+        }));
+    }
 
-    let filtered = trackerData.filter(item => {
-      
-      if (!isSpecificSearch) {
-        return item.dateStr === todayStr;
-      }
-      
-      const subj = (item.subject || '').toLowerCase();
-      const chap = (item.chapter || '').toLowerCase();
-      return subj.includes(query) || chap.includes(query);
+    function renderBookmarksTab() {
+        const box = document.getElementById('bookmarksContent');
+        if (!box) return;
+        const list = course().chapters.filter((c) => state.chapters[c.docId]?.bookmarked);
+        if (!list.length) {
+            box.innerHTML = `<div class="empty-placeholder" style="padding:36px">No bookmarked chapters yet for <strong>${esc(course().code)}</strong>.</div>`;
+            return;
+        }
+        box.innerHTML = `<div class="stack-list">${list.map((c) => `<div class="item-card">
+            <div class="item-card-header">
+                <button type="button" class="item-card-title" style="color:var(--acca-red);text-align:left" data-open-ch="${esc(c.docId)}">${esc(c.title)}</button>
+                <button type="button" class="btn-outline" data-unbm="${esc(c.docId)}">Remove</button>
+            </div>
+            <div class="muted-text">${esc(c.summary)}</div>
+        </div>`).join('')}</div>`;
+        box.querySelectorAll('[data-open-ch]').forEach((b) => b.addEventListener('click', () => jumpToChapter(b.getAttribute('data-open-ch'))));
+        box.querySelectorAll('[data-unbm]').forEach((b) => b.addEventListener('click', () => {
+            const id = b.getAttribute('data-unbm');
+            getChapterState(id).bookmarked = false;
+            persist();
+            saveChapterProgressCloud(id, { bookmarked: false });
+            renderBookmarksTab();
+        }));
+    }
+
+    function renderHighlightsTab() {
+        const box = document.getElementById('highlightsContent');
+        if (!box) return;
+        const scoped = state.highlights.filter((h) => !h.courseId || h.courseId === currentCourse);
+        const filtered = scoped.filter((h) => hlColorFilter === 'all' || h.color === hlColorFilter);
+        box.innerHTML = `
+            <div class="contents-toolbar">
+                <div class="toolbar-left">
+                    <span class="contents-label">Saved Highlights (${scoped.length})</span>
+                    <select id="hlFilterSelect" class="filter-select">
+                        <option value="all" ${hlColorFilter === 'all' ? 'selected' : ''}>All Colors</option>
+                        <option value="yellow" ${hlColorFilter === 'yellow' ? 'selected' : ''}>Yellow</option>
+                        <option value="green" ${hlColorFilter === 'green' ? 'selected' : ''}>Green</option>
+                        <option value="pink" ${hlColorFilter === 'pink' ? 'selected' : ''}>Pink</option>
+                        <option value="blue" ${hlColorFilter === 'blue' ? 'selected' : ''}>Blue</option>
+                    </select>
+                </div>
+            </div>
+            ${filtered.length === 0
+                ? `<div class="empty-placeholder" style="padding:36px">No highlights yet. Save quotes or rules from any expanded chapter.</div>`
+                : `<div class="stack-list">${filtered.map((h) => {
+                    const ch = chapterById(h.chapterId);
+                    return `<div class="item-card hl-${esc(h.color)}">
+                        <div class="item-card-header">
+                            <button type="button" class="item-card-title" style="text-align:left" data-open-ch="${esc(h.chapterId)}">${esc(ch ? ch.title : h.chapterId)}</button>
+                            <button type="button" class="btn-ghost btn-danger-ghost" data-del-hl="${esc(h.id)}">Delete</button>
+                        </div>
+                        <p style="font-size:13.5px">${esc(h.text)}</p>
+                    </div>`;
+                }).join('')}</div>`}`;
+        document.getElementById('hlFilterSelect')?.addEventListener('change', (e) => { hlColorFilter = e.target.value; renderHighlightsTab(); });
+        box.querySelectorAll('[data-open-ch]').forEach((b) => b.addEventListener('click', () => jumpToChapter(b.getAttribute('data-open-ch'))));
+        box.querySelectorAll('[data-del-hl]').forEach((b) => b.addEventListener('click', () => {
+            state.highlights = state.highlights.filter((h) => h.id !== b.getAttribute('data-del-hl'));
+            persist();
+            renderHighlightsTab();
+        }));
+    }
+
+    // ----------------------------------------------------------------------
+    // Flashcards & Quizzes (AA)
+    // ----------------------------------------------------------------------
+    function getFilteredFlashcards() {
+        const all = getAllFlashcards();
+        const filtered = fcFilter === 'all' ? all : all.filter((f) => f.chapterId === fcFilter);
+        if (!fcDeckOrder) return filtered;
+        const map = new Map(filtered.map((c) => [c.id, c]));
+        return fcDeckOrder.map((id) => map.get(id)).filter(Boolean);
+    }
+
+    function renderFlashcardsView() {
+        const container = document.getElementById('flashcardsContent');
+        if (!container) return;
+        const allCards = getAllFlashcards();
+        const deck = getFilteredFlashcards();
+        if (fcIndex >= deck.length) fcIndex = 0;
+        const knownCount = allCards.filter((c) => state.flashcardStatus[c.id] === 'known').length;
+        const chIds = [...new Set(allCards.map((c) => c.chapterId))];
+
+        let stageHtml = `<div class="empty-placeholder" style="padding:40px">No flashcards in this filter yet.</div>`;
+        if (deck.length) {
+            const card = deck[fcIndex];
+            const ch = CATALOG.aa.chapters.find((c) => c.id === card.chapterId);
+            const status = state.flashcardStatus[card.id] || '';
+            const isCustom = state.customFlashcards.some((c) => c.id === card.id);
+            stageHtml = `<div class="fc-stage">
+                <div class="flashcard-box" id="flashcardFlipBox" role="button" tabindex="0">
+                    <div class="fc-meta">
+                        <span>${esc(ch ? ch.title : 'General AA')}</span>
+                        <span>Card ${fcIndex + 1} / ${deck.length} ${status === 'known' ? '• <strong style="color:var(--conf-high)">Known</strong>' : status === 'learning' ? '• <strong style="color:var(--conf-med)">Still Learning</strong>' : ''}</span>
+                    </div>
+                    <div class="fc-body ${fcFlipped ? 'answer' : ''}" style="white-space:pre-line">${esc(fcFlipped ? card.back : card.front)}</div>
+                    <div class="fc-hint">${fcFlipped ? 'Click card to flip back' : 'Click card to reveal answer'}</div>
+                </div>
+                <div class="fc-actions">
+                    <div class="flex-row">
+                        <button type="button" class="btn-outline" id="fcPrevBtn">← Prev</button>
+                        <button type="button" class="btn-outline" id="fcNextBtn">Next →</button>
+                    </div>
+                    <div class="flex-row">
+                        <button type="button" class="btn-outline" style="color:var(--conf-med);border-color:var(--conf-med)" id="fcLearningBtn">Still Learning</button>
+                        <button type="button" class="btn-primary" style="background:var(--conf-high);border-color:var(--conf-high)" id="fcKnownBtn">✓ Know This</button>
+                        ${isCustom ? `<button type="button" class="btn-ghost btn-danger-ghost" id="fcDeleteBtn">Delete</button>` : ''}
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        container.innerHTML = `<div class="fc-toolbar">
+            <div class="flex-row">
+                <select id="fcFilterSelect" class="filter-select">
+                    <option value="all" ${fcFilter === 'all' ? 'selected' : ''}>All Chapters (${allCards.length})</option>
+                    ${chIds.map((cid) => {
+                        const ch = CATALOG.aa.chapters.find((c) => c.id === cid);
+                        return `<option value="${esc(cid)}" ${fcFilter === cid ? 'selected' : ''}>${esc(ch ? ch.title : cid)}</option>`;
+                    }).join('')}
+                </select>
+                <button type="button" class="btn-outline" id="fcShuffleBtn">Shuffle</button>
+            </div>
+            <div class="muted-text">Mastered: <strong>${knownCount} / ${allCards.length}</strong></div>
+        </div>${stageHtml}`;
+
+        document.getElementById('fcFilterSelect').addEventListener('change', (e) => { fcFilter = e.target.value; fcIndex = 0; fcFlipped = false; fcDeckOrder = null; renderFlashcardsView(); });
+        document.getElementById('fcShuffleBtn').addEventListener('click', () => {
+            const ids = getFilteredFlashcards().map((c) => c.id);
+            for (let i = ids.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [ids[i], ids[j]] = [ids[j], ids[i]]; }
+            fcDeckOrder = ids; fcIndex = 0; fcFlipped = false; renderFlashcardsView();
+        });
+        const box = document.getElementById('flashcardFlipBox');
+        if (box) {
+            const card = deck[fcIndex];
+            const toggleFlip = () => { fcFlipped = !fcFlipped; renderFlashcardsView(); };
+            box.addEventListener('click', toggleFlip);
+            box.addEventListener('keydown', (e) => {
+                if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggleFlip(); }
+            });
+            document.getElementById('fcPrevBtn').addEventListener('click', () => { fcIndex = (fcIndex - 1 + deck.length) % deck.length; fcFlipped = false; renderFlashcardsView(); });
+            document.getElementById('fcNextBtn').addEventListener('click', () => { fcIndex = (fcIndex + 1) % deck.length; fcFlipped = false; renderFlashcardsView(); });
+            document.getElementById('fcLearningBtn').addEventListener('click', () => { state.flashcardStatus[card.id] = 'learning'; persist(); fcIndex = (fcIndex + 1) % deck.length; fcFlipped = false; renderFlashcardsView(); });
+            document.getElementById('fcKnownBtn').addEventListener('click', () => { state.flashcardStatus[card.id] = 'known'; persist(); fcIndex = (fcIndex + 1) % deck.length; fcFlipped = false; renderFlashcardsView(); });
+            document.getElementById('fcDeleteBtn')?.addEventListener('click', () => {
+                state.customFlashcards = state.customFlashcards.filter((c) => c.id !== card.id);
+                delete state.flashcardStatus[card.id];
+                if (fcFilter !== 'all' && !getAllFlashcards().some((c) => c.chapterId === fcFilter)) {
+                    fcFilter = 'all';
+                }
+                fcDeckOrder = null; fcFlipped = false; fcIndex = 0; persist(); renderFlashcardsView();
+                showToast('Flashcard deleted');
+            });
+        }
+    }
+
+    function renderQuizzesView() {
+        const container = document.getElementById('quizzesContent');
+        if (!container) return;
+        const all = getAllQuizQuestions();
+        const list = quizFilter === 'all' ? all : all.filter((q) => q.chapterId === quizFilter);
+        const chIds = [...new Set(all.map((q) => q.chapterId))];
+        const toolbar = `<div class="fc-toolbar">
+            <div class="flex-row">
+                <select id="qzFilterSelect" class="filter-select">
+                    <option value="all" ${quizFilter === 'all' ? 'selected' : ''}>All Questions (${all.length})</option>
+                    ${chIds.map((cid) => {
+                        const ch = CATALOG.aa.chapters.find((c) => c.id === cid);
+                        return `<option value="${esc(cid)}" ${quizFilter === cid ? 'selected' : ''}>${esc(ch ? ch.title : cid)}</option>`;
+                    }).join('')}
+                </select>
+                <button type="button" class="btn-outline" id="qzResetBtn">Reset</button>
+            </div>
+            <div class="muted-text">Answered: <strong>${list.filter((q) => quizAnswers[q.id] !== undefined).length} / ${list.length}</strong></div>
+        </div>`;
+
+        if (!list.length) {
+            container.innerHTML = toolbar + `<div class="empty-placeholder" style="padding:36px">No questions yet.</div>`;
+        } else if (quizShowSummary) {
+            const correct = list.filter((q) => quizAnswers[q.id] === q.correct).length;
+            const pct = Math.round((correct / list.length) * 100);
+            container.innerHTML = toolbar + `<div class="quiz-card">
+                <h2 class="mb-12">Quiz Summary</h2>
+                <div class="stat-value ${pct >= 50 ? 'high' : 'low'} mb-12">${correct} / ${list.length} (${pct}%)</div>
+                <div class="flex-row"><button type="button" class="btn-primary" id="qzRetakeBtn">Retake Quiz</button><button type="button" class="btn-outline" id="qzReviewBtn">Review</button></div>
+            </div>`;
+        } else {
+            if (quizIndex >= list.length) quizIndex = 0;
+            const q = list[quizIndex];
+            const ch = CATALOG.aa.chapters.find((c) => c.id === q.chapterId);
+            const chosen = quizAnswers[q.id];
+            const answered = chosen !== undefined;
+            const isCustom = state.customQuiz.some((cq) => cq.id === q.id);
+            container.innerHTML = toolbar + `<div class="quiz-card">
+                <div class="fc-meta mb-12"><span>${esc(ch ? ch.title : 'General AA')}</span><span>Question ${quizIndex + 1} / ${list.length}</span></div>
+                <h3 style="font-size:16px;margin-bottom:16px">${esc(q.question)}</h3>
+                ${q.options.map((opt, idx) => `<button type="button" class="quiz-option ${answered ? (idx === q.correct ? 'correct' : idx === chosen ? 'wrong' : '') : ''}" data-qz-opt="${idx}" ${answered ? 'disabled' : ''}><strong>${String.fromCharCode(65 + idx)}.</strong><span>${esc(opt)}</span></button>`).join('')}
+                ${answered && q.explanation ? `<div class="quiz-explanation"><strong>Explanation:</strong> ${esc(q.explanation)}</div>` : ''}
+                <div class="fc-actions mt-12">
+                    <div class="flex-row">
+                        <button type="button" class="btn-outline" id="qzPrevBtn" ${quizIndex === 0 ? 'disabled style="opacity:.5"' : ''}>← Prev</button>
+                        ${quizIndex === list.length - 1 ? `<button type="button" class="btn-primary" id="qzFinishBtn">View Score</button>` : `<button type="button" class="btn-primary" id="qzNextBtn">Next →</button>`}
+                    </div>
+                    ${isCustom ? `<button type="button" class="btn-ghost btn-danger-ghost" id="qzDeleteBtn">Delete Question</button>` : ''}
+                </div>
+            </div>`;
+            container.querySelectorAll('[data-qz-opt]').forEach((b) => b.addEventListener('click', () => { quizAnswers[q.id] = Number(b.getAttribute('data-qz-opt')); renderQuizzesView(); }));
+            document.getElementById('qzPrevBtn')?.addEventListener('click', () => { quizIndex = Math.max(0, quizIndex - 1); renderQuizzesView(); });
+            document.getElementById('qzNextBtn')?.addEventListener('click', () => { quizIndex = Math.min(list.length - 1, quizIndex + 1); renderQuizzesView(); });
+            document.getElementById('qzFinishBtn')?.addEventListener('click', () => { quizShowSummary = true; renderQuizzesView(); });
+            document.getElementById('qzDeleteBtn')?.addEventListener('click', () => {
+                state.customQuiz = state.customQuiz.filter((cq) => cq.id !== q.id);
+                delete quizAnswers[q.id];
+                if (quizFilter !== 'all' && !getAllQuizQuestions().some((cq) => cq.chapterId === quizFilter)) {
+                    quizFilter = 'all';
+                }
+                quizIndex = 0; persist(); renderQuizzesView(); showToast('Question deleted');
+            });
+        }
+        document.getElementById('qzFilterSelect')?.addEventListener('change', (e) => { quizFilter = e.target.value; quizIndex = 0; quizShowSummary = false; renderQuizzesView(); });
+        document.getElementById('qzResetBtn')?.addEventListener('click', () => { list.forEach((q) => delete quizAnswers[q.id]); quizIndex = 0; quizShowSummary = false; renderQuizzesView(); });
+        document.getElementById('qzRetakeBtn')?.addEventListener('click', () => { list.forEach((q) => delete quizAnswers[q.id]); quizIndex = 0; quizShowSummary = false; renderQuizzesView(); });
+        document.getElementById('qzReviewBtn')?.addEventListener('click', () => { quizIndex = 0; quizShowSummary = false; renderQuizzesView(); });
+    }
+
+    // ----------------------------------------------------------------------
+    // Question Banks & Practice View (Kaplan/BPP imported for FR + AA Links)
+    // ----------------------------------------------------------------------
+    function renderPracticeView() {
+        const container = document.getElementById('practiceContent');
+        if (!container) return;
+        const c = course();
+        const tabLbl = document.getElementById('practiceTabLabel');
+        if (tabLbl) {
+            tabLbl.textContent = currentCourse === 'fr'
+                ? 'Kaplan & BPP Kits, Links & Mock Tracker'
+                : currentCourse === 'aa'
+                    ? 'CBE Links, Section B Checklist & Mock Tracker'
+                    : 'Practice Links & Mock Tracker';
+        }
+        const kits = c.questionBanks || [];
+        const customLinks = state.practiceLinks[currentCourse] || [];
+        const checklist = currentCourse === 'aa' ? (window.AA_SECTION_B_CHECKLIST || []) : [];
+
+        const kitsHtml = kits.length
+            ? `<div class="qb-grid mb-20">${kits.map((k) => `<div class="item-card" style="display:flex;flex-direction:column;gap:10px">
+                <div class="flex-row" style="justify-content:space-between">
+                    <strong style="font-size:16px">${esc(k.title)}</strong>
+                    ${k.badge ? `<span class="new-pill">${esc(k.badge)}</span>` : ''}
+                </div>
+                <p class="muted-text" style="flex:1">${esc(k.description)}</p>
+                <a href="${esc(safeUrl(k.url) || '#')}" target="_blank" rel="noopener noreferrer" class="btn-primary btn-full">${esc(k.buttonLabel)} ↗</a>
+            </div>`).join('')}</div>`
+            : '';
+
+        container.innerHTML = `${kitsHtml}
+            <div class="practice-grid">
+                <div class="item-card">
+                    <div class="sub-card-header"><span class="sub-card-title">${esc(c.code)} Practice &amp; Past Paper Links</span></div>
+                    ${customLinks.length
+                        ? `<div class="material-list mb-12">${customLinks.map((l) => `<div class="material-item">
+                            <a class="material-link" href="${esc(safeUrl(l.url) || '#')}" target="_blank" rel="noopener noreferrer">
+                                <span class="material-type">${esc(l.type)}</span><span>${esc(l.title)}</span>
+                            </a>
+                            <button type="button" class="btn-ghost btn-danger-ghost" data-del-pl="${esc(l.id)}">Remove</button>
+                        </div>`).join('')}</div>`
+                        : `<div class="empty-placeholder mb-12">Paste your ACCA CBE Practice Platform, Kaplan/BPP kit, or past paper links here.</div>`}
+                    <form id="addPracticeLinkForm" class="stack-list" style="gap:8px">
+                        <div class="inline-form-row">
+                            <input type="text" class="field-input" name="title" placeholder="Title (e.g. ACCA CBE Practice Platform)" required>
+                            <select class="field-select" name="type"><option>Platform</option><option>Kaplan</option><option>BPP</option><option>Past Paper</option><option>Mock</option></select>
+                        </div>
+                        <input type="text" class="field-input" name="url" placeholder="https://..." required>
+                        <button type="submit" class="btn-outline" style="align-self:flex-start">+ Add Practice Link</button>
+                    </form>
+                </div>
+
+                ${checklist.length ? `<div class="item-card">
+                    <div class="sub-card-header"><span class="sub-card-title">AA Section B Technique Checklist</span></div>
+                    <div class="stack-list" style="gap:10px">${checklist.map((item) => `<label class="checkbox-label" style="align-items:flex-start;gap:10px">
+                        <input type="checkbox" style="margin-top:3px" data-sb-chk="${esc(item.id)}" ${state.checklist[item.id] ? 'checked' : ''}>
+                        <span><strong style="font-size:13px;display:block">${esc(item.topic)}</strong><span class="muted-text" style="font-size:12px">${esc(item.tip)}</span></span>
+                    </label>`).join('')}</div>
+                </div>` : `<div class="item-card">
+                    <div class="sub-card-header"><span class="sub-card-title">${esc(c.code)} Exam Format Reminder</span></div>
+                    <p class="muted-text mb-12">${esc(c.overview)}</p>
+                    <div class="stack-list" style="gap:8px">
+                        <div class="area-pill" style="padding:8px 10px">${esc(c.examFormat.sectionA)}</div>
+                        ${c.examFormat.sectionB ? `<div class="area-pill" style="padding:8px 10px">${esc(c.examFormat.sectionB)}</div>` : ''}
+                        ${c.examFormat.sectionC ? `<div class="area-pill" style="padding:8px 10px">${esc(c.examFormat.sectionC)}</div>` : ''}
+                    </div>
+                </div>`}
+            </div>
+
+            <div class="item-card">
+                <div class="sub-card-header"><span class="sub-card-title">Mock Exam Score Tracker (Pass Mark: 50%)</span></div>
+                <form id="addMockForm" class="flex-row mb-16">
+                    <input type="text" class="field-input" name="name" placeholder="Mock name (e.g. ${esc(c.code)} CBE Mock 1)" style="flex:2;min-width:170px" required>
+                    <input type="date" class="field-input" name="date" style="flex:1;min-width:140px" required>
+                    <input type="number" class="field-input" name="score" min="0" max="100" placeholder="/ 100" style="width:100px" required>
+                    <input type="text" class="field-input" name="notes" placeholder="Weak area / notes" style="flex:2;min-width:160px">
+                    <button type="submit" class="btn-primary">Log Score</button>
+                </form>
+                ${state.mockExams.length === 0
+                    ? `<div class="empty-placeholder">No mock exams logged yet.</div>`
+                    : `<div style="overflow-x:auto"><table class="data-table"><thead><tr><th>Mock</th><th>Date</th><th>Score</th><th>Status</th><th>Notes</th><th></th></tr></thead><tbody>
+                        ${state.mockExams.map((m) => `<tr><td><strong>${esc(m.name)}</strong></td><td class="muted-text">${esc(m.date)}</td><td><strong>${esc(m.score)}%</strong></td><td>${Number(m.score) >= 50 ? '<span class="conf-pill high">Pass</span>' : '<span class="conf-pill low">Review</span>'}</td><td class="muted-text">${esc(m.notes || '—')}</td><td><button type="button" class="btn-ghost btn-danger-ghost" data-del-mock="${esc(m.id)}">Remove</button></td></tr>`).join('')}
+                    </tbody></table></div>`}
+            </div>`;
+
+        document.getElementById('addPracticeLinkForm').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const f = e.target;
+            const url = safeUrl(f.url.value);
+            if (!url) { showToast('Enter a valid http(s) URL.'); return; }
+            state.practiceLinks[currentCourse] = state.practiceLinks[currentCourse] || [];
+            state.practiceLinks[currentCourse].push({ id: uid('pl'), title: f.title.value.trim(), type: f.type.value, url });
+            persist(); renderPracticeView(); showToast('Practice link added');
+        });
+        container.querySelectorAll('[data-del-pl]').forEach((b) => b.addEventListener('click', () => {
+            state.practiceLinks[currentCourse] = (state.practiceLinks[currentCourse] || []).filter((l) => l.id !== b.getAttribute('data-del-pl'));
+            persist(); renderPracticeView();
+        }));
+        container.querySelectorAll('[data-sb-chk]').forEach((chk) => chk.addEventListener('change', () => {
+            state.checklist[chk.getAttribute('data-sb-chk')] = chk.checked; persist();
+        }));
+        document.getElementById('addMockForm').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const f = e.target;
+            state.mockExams.unshift({ id: uid('mock'), name: f.name.value.trim(), date: f.date.value, score: Number(f.score.value), notes: f.notes.value.trim() });
+            persist(); renderPracticeView(); showToast('Mock score logged');
+        });
+        container.querySelectorAll('[data-del-mock]').forEach((b) => b.addEventListener('click', () => {
+            state.mockExams = state.mockExams.filter((m) => m.id !== b.getAttribute('data-del-mock'));
+            persist(); renderPracticeView();
+        }));
+    }
+
+    // ----------------------------------------------------------------------
+    // Study Tracker View (imported from acca-mock-portal — Firestore synced!)
+    // ----------------------------------------------------------------------
+    async function loadTrackerData() {
+        if (db && fbUser) {
+            try {
+                const snap = await db.collection('users').doc(fbUser.uid).collection('studyTracker').get();
+                trackerEntries = [];
+                snap.forEach((d) => trackerEntries.push({ id: d.id, ...d.data(), cloud: true }));
+            } catch (err) {
+                console.warn('Tracker cloud read failed:', err.message);
+                trackerEntries = [...state.localTracker];
+            }
+        } else {
+            trackerEntries = [...state.localTracker];
+        }
+        renderTrackerTable();
+    }
+
+    function renderTrackerView() {
+        const container = document.getElementById('trackerContent');
+        if (!container) return;
+        const c = course();
+        const today = new Date().toLocaleDateString('en-CA');
+        const sections = currentCourse === 'fr'
+            ? ['Section A (OTQs)', 'Section B (OT Cases)', 'Section C (CRQs)']
+            : ['Section A (OT Cases)', 'Section B (CRQs)', 'Revision / Notes'];
+
+        container.innerHTML = `
+            <div class="item-card mb-20">
+                <div class="sub-card-header"><span class="sub-card-title">Log Practice Session</span></div>
+                <form id="trackerForm" class="tracker-form-grid">
+                    <div class="field-group" style="margin-bottom:0">
+                        <label for="trSubject">Course / Subject</label>
+                        <input type="text" id="trSubject" class="field-input" value="${esc(c.trackerSubject)}" required>
+                    </div>
+                    <div class="field-group" style="margin-bottom:0">
+                        <label for="trChapter">Chapter / Topic</label>
+                        <select id="trChapter" class="field-select" required>
+                            <option value="">Select Chapter</option>
+                            ${c.chapters.map((ch) => `<option value="${esc(ch.title)}">${esc(ch.title)}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div class="field-group" style="margin-bottom:0">
+                        <label for="trSource">Source</label>
+                        <select id="trSource" class="field-select">
+                            <option>Study Hub</option><option>Kaplan</option><option>BPP</option><option>Mixed</option><option>Other</option>
+                        </select>
+                    </div>
+                    <div class="field-group" style="margin-bottom:0">
+                        <label for="trSection">Section</label>
+                        <select id="trSection" class="field-select">
+                            ${sections.map((s) => `<option>${esc(s)}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div class="field-group" style="margin-bottom:0">
+                        <label for="trQty">Quantity</label>
+                        <input type="text" id="trQty" class="field-input" placeholder="e.g. 10q" required>
+                    </div>
+                    <div class="field-group" style="margin-bottom:0">
+                        <label for="trTime">Time Spent (mins)</label>
+                        <input type="number" id="trTime" class="field-input" min="1" placeholder="45" required>
+                    </div>
+                    <div class="field-group" style="margin-bottom:0">
+                        <label for="trDate">Date</label>
+                        <input type="date" id="trDate" class="field-input" value="${esc(today)}" required>
+                    </div>
+                    <div>
+                        <button type="submit" id="trSubmitBtn" class="btn-primary btn-full">Log Session</button>
+                    </div>
+                </form>
+            </div>
+
+            <div class="item-card">
+                <div class="sub-card-header" style="flex-wrap:wrap">
+                    <span class="sub-card-title">Practice History</span>
+                    <input type="search" id="trSearch" class="field-input" style="max-width:260px;padding:6px 12px" placeholder="Search chapter or subject (expands history)...">
+                </div>
+                <div style="overflow-x:auto">
+                    <table class="data-table">
+                        <thead><tr>
+                            <th><button type="button" class="text-link-btn" data-tr-sort="dateStr">Date ↕</button></th>
+                            <th><button type="button" class="text-link-btn" data-tr-sort="subject">Subject ↕</button></th>
+                            <th><button type="button" class="text-link-btn" data-tr-sort="chapter">Chapter ↕</button></th>
+                            <th><button type="button" class="text-link-btn" data-tr-sort="source">Source ↕</button></th>
+                            <th>Section</th>
+                            <th>Qty</th>
+                            <th><button type="button" class="text-link-btn" data-tr-sort="timeMins">Mins ↕</button></th>
+                            <th></th>
+                        </tr></thead>
+                        <tbody id="trTableBody"><tr><td colspan="8" style="text-align:center" class="muted-text">Loading tracker data...</td></tr></tbody>
+                    </table>
+                </div>
+            </div>`;
+
+        document.getElementById('trackerForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const btn = document.getElementById('trSubmitBtn');
+            btn.disabled = true; btn.textContent = 'Saving...';
+            const entry = {
+                subject: document.getElementById('trSubject').value.trim(),
+                chapter: document.getElementById('trChapter').value,
+                source: document.getElementById('trSource').value,
+                section: document.getElementById('trSection').value,
+                qty: document.getElementById('trQty').value.trim(),
+                timeMins: Number(document.getElementById('trTime').value),
+                dateStr: document.getElementById('trDate').value
+            };
+            if (db && fbUser) {
+                try {
+                    await db.collection('users').doc(fbUser.uid).collection('studyTracker').add({
+                        ...entry,
+                        timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                    });
+                    showToast('Session logged');
+                } catch {
+                    state.localTracker.unshift({ id: uid('tr'), ...entry });
+                    persist();
+                    showToast('Saved locally');
+                }
+            } else {
+                state.localTracker.unshift({ id: uid('tr'), ...entry });
+                persist();
+                showToast('Session logged locally');
+            }
+            document.getElementById('trQty').value = '';
+            document.getElementById('trTime').value = '';
+            btn.disabled = false; btn.textContent = 'Log Session';
+            await loadTrackerData();
+        });
+
+        document.getElementById('trSearch').addEventListener('input', renderTrackerTable);
+        container.querySelectorAll('[data-tr-sort]').forEach((b) => b.addEventListener('click', () => {
+            const col = b.getAttribute('data-tr-sort');
+            if (trackerSortCol === col) trackerSortAsc = !trackerSortAsc;
+            else { trackerSortCol = col; trackerSortAsc = true; }
+            renderTrackerTable();
+        }));
+
+        loadTrackerData();
+    }
+
+    function renderTrackerTable() {
+        const tbody = document.getElementById('trTableBody');
+        if (!tbody) return;
+        const q = (document.getElementById('trSearch')?.value || '').trim().toLowerCase();
+        const todayStr = new Date().toLocaleDateString('en-CA');
+        const expandHistory = q.length >= 2;
+
+        const filtered = trackerEntries.filter((it) => {
+            if (!expandHistory) return it.dateStr === todayStr;
+            return `${it.subject || ''} ${it.chapter || ''} ${it.source || ''} ${it.dateStr || ''}`.toLowerCase().includes(q);
+        });
+
+        filtered.sort((a, b) => {
+            if (trackerSortCol === 'timeMins') {
+                return trackerSortAsc ? (Number(a.timeMins) - Number(b.timeMins)) : (Number(b.timeMins) - Number(a.timeMins));
+            }
+            const va = String(a[trackerSortCol] || '').toLowerCase();
+            const vb = String(b[trackerSortCol] || '').toLowerCase();
+            if (va < vb) return trackerSortAsc ? -1 : 1;
+            if (va > vb) return trackerSortAsc ? 1 : -1;
+            return 0;
+        });
+
+        if (!filtered.length) {
+            tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:24px" class="muted-text">${expandHistory ? 'No matching sessions found.' : 'No practice sessions logged today. Type in the search box to browse all history.'}</td></tr>`;
+            return;
+        }
+
+        tbody.innerHTML = filtered.map((it) => `<tr>
+            <td>${esc(it.dateStr || '—')}</td>
+            <td><strong>${esc(it.subject || '—')}</strong></td>
+            <td>${esc(it.chapter || '—')}</td>
+            <td><span class="area-pill">${esc(it.source || '—')}</span></td>
+            <td class="muted-text">${esc(it.section || '—')}</td>
+            <td style="font-weight:700;color:var(--acca-red)">${esc(it.qty || 0)}</td>
+            <td class="muted-text">${esc(it.timeMins || 0)}m</td>
+            <td><button type="button" class="btn-ghost btn-danger-ghost" data-del-tr="${esc(it.id)}" data-cloud="${it.cloud ? '1' : '0'}">Delete</button></td>
+        </tr>`).join('');
+
+        tbody.querySelectorAll('[data-del-tr]').forEach((b) => b.addEventListener('click', async () => {
+            const id = b.getAttribute('data-del-tr');
+            const isCloud = b.getAttribute('data-cloud') === '1';
+            if (isCloud && db && fbUser) {
+                try { await db.collection('users').doc(fbUser.uid).collection('studyTracker').doc(id).delete(); } catch {}
+            } else {
+                state.localTracker = state.localTracker.filter((x) => x.id !== id);
+                persist();
+            }
+            showToast('Entry deleted');
+            loadTrackerData();
+        }));
+    }
+
+    // ----------------------------------------------------------------------
+    // 30-Day FR Study Planner (imported from acca-mock-portal plannerData.js)
+    // ----------------------------------------------------------------------
+    function renderPlannerView() {
+        const container = document.getElementById('plannerContent');
+        if (!container) return;
+        const plan = window.fr30DayPlan || [];
+        if (!plan.length) {
+            container.innerHTML = `<div class="empty-placeholder">30-Day Planner data not found.</div>`;
+            return;
+        }
+        const dayData = plan.find((d) => d.day === plannerActiveDay) || plan[0];
+
+        container.innerHTML = `
+            <div class="item-card mb-16">
+                <div class="sub-card-title mb-12">Select Day Roadmap</div>
+                <div class="day-pills-bar">${plan.map((d) => `<button type="button" class="day-pill-btn ${d.day === dayData.day ? 'active' : ''}" data-day="${d.day}">Day ${d.day}</button>`).join('')}</div>
+            </div>
+            <h2 style="font-size:18px;margin-bottom:14px">Day ${dayData.day} — ${esc(dayData.focus)}</h2>
+            <div class="practice-grid">
+                <div class="item-card" style="border-top:4px solid #3b82f6"><div class="stat-label">Topic / Chapter</div><div style="font-weight:700;font-size:15px">${esc(dayData.topic)}</div></div>
+                <div class="item-card" style="border-top:4px solid #f59e0b"><div class="stat-label">Study Hours &amp; Material</div><div style="font-weight:700;font-size:15px">${esc(dayData.hours)} • <span class="muted-text">${esc(dayData.material)}</span></div></div>
+                <div class="item-card" style="border-top:4px solid #10b981"><div class="stat-label">Practice Target</div><div style="font-weight:600;font-size:14px">${esc(dayData.practice)} (${esc(dayData.numericals)})</div></div>
+                <div class="item-card" style="border-top:4px solid #ec4899"><div class="stat-label">Key Focus Areas</div><ul style="padding-left:18px;font-size:13px">${(dayData.areas || []).map((a) => `<li>${esc(a)}</li>`).join('')}</ul></div>
+            </div>
+            <div class="item-card">
+                <div class="sub-card-title mb-12">Day ${dayData.day} Task Checklist (saved locally)</div>
+                <div class="stack-list" style="gap:8px">${(dayData.tasks || []).map((task, idx) => {
+                    const key = `planner_day_${dayData.day}_task_${idx}`;
+                    const checked = localStorage.getItem(key) === 'true';
+                    return `<label class="checkbox-label"><input type="checkbox" data-pl-key="${esc(key)}" ${checked ? 'checked' : ''}><span>${esc(task)}</span></label>`;
+                }).join('')}</div>
+            </div>`;
+
+        container.querySelectorAll('[data-day]').forEach((b) => b.addEventListener('click', () => {
+            plannerActiveDay = Number(b.getAttribute('data-day'));
+            renderPlannerView();
+        }));
+        container.querySelectorAll('[data-pl-key]').forEach((chk) => chk.addEventListener('change', () => {
+            localStorage.setItem(chk.getAttribute('data-pl-key'), String(chk.checked));
+        }));
+    }
+
+    // ----------------------------------------------------------------------
+    // Exam Chart & Formula Guide (FR from acca-mock-portal + AA overview)
+    // ----------------------------------------------------------------------
+    function renderExamChartView() {
+        const container = document.getElementById('examChartContent');
+        const titleEl = document.getElementById('chartPageTitle');
+        if (!container) return;
+
+        if (currentCourse === 'aa') {
+            titleEl.textContent = '(AA) Audit and Assurance — Exam Guide & Structure';
+            container.innerHTML = `
+                <div class="underline-tabs"><span class="tab-btn active">Sep 2026 – Jun 2027 Guide</span></div>
+                <div class="practice-grid">
+                    <div class="item-card" style="border-top:4px solid var(--acca-red)">
+                        <div class="sub-card-title mb-12">Exam Pattern (3 hrs • 100 Marks • 50% Pass)</div>
+                        <div class="stack-list" style="gap:10px">
+                            <div class="area-pill" style="padding:10px 12px;font-size:12.5px"><strong>Section A (30 marks):</strong> 3 cases × 5 OTQs (2 marks each)</div>
+                            <div class="area-pill" style="padding:10px 12px;font-size:12.5px"><strong>Section B (70 marks):</strong> 1×30m + 2×20m constructed-response</div>
+                            <div class="area-pill" style="padding:10px 12px;font-size:12.5px"><strong>ISAs Cut-off:</strong> Issued up to 31 August 2025</div>
+                        </div>
+                    </div>
+                    <div class="item-card" style="border-top:4px solid #10b981">
+                        <div class="sub-card-title mb-12">Syllabus Areas A–F</div>
+                        <ul style="padding-left:18px;font-size:13px;line-height:1.7">
+                            <li><strong>Part A:</strong> Audit Framework &amp; Regulation (Ch 1–4, 14)</li>
+                            <li><strong>Part B:</strong> Planning &amp; Risk Assessment (Ch 5–8, 10–11)</li>
+                            <li><strong>Part C:</strong> Internal Control (Ch 9, 12–13)</li>
+                            <li><strong>Part D:</strong> Audit Evidence (Ch 15–19, 21–28)</li>
+                            <li><strong>Part E:</strong> Review &amp; Reporting (Ch 20, 29–31)</li>
+                            <li><strong>Part F:</strong> Employability &amp; Technology Skills (CBE)</li>
+                        </ul>
+                    </div>
+                </div>
+                <div class="item-card">
+                    <div class="sub-card-title mb-12">High-Scoring Answer Formula</div>
+                    <p style="font-size:13.5px"><strong>Audit Risk:</strong> State scenario fact → Over/Understatement &amp; assertion → Direct substantive auditor response.<br>
+                    <strong>Internal Control:</strong> Deficiency (what is missing) → Impact (business risk) → Specific actionable recommendation.</p>
+                </div>`;
+            return;
+        }
+
+        titleEl.textContent = 'ACCA FR Complete Study Guide & Formula Chart';
+        const tabs = `
+            <div class="underline-tabs">
+                <button type="button" class="tab-btn ${chartActiveTab === 1 ? 'active' : ''}" data-ct="1">Smart Strategy (70+ Target)</button>
+                <button type="button" class="tab-btn ${chartActiveTab === 2 ? 'active' : ''}" data-ct="2">Complete Syllabus &amp; Pattern</button>
+                <button type="button" class="tab-btn ${chartActiveTab === 3 ? 'active' : ''}" data-ct="3">19-Standard Formula Chart</button>
+            </div>`;
+
+        let body = '';
+        if (chartActiveTab === 1) {
+            body = `<div class="practice-grid">
+                <div class="item-card" style="border-top:4px solid #10b981">
+                    <div class="sub-card-title mb-12">Section Strategy (Target 70+ Marks)</div>
+                    <div class="stack-list" style="gap:10px">
+                        <div class="material-item"><span><strong>Section A (30 Marks)</strong> — 15 OTQs</span><span class="conf-pill high">Target 25+</span></div>
+                        <div class="material-item"><span><strong>Section B (30 Marks)</strong> — 3 OT Cases</span><span class="meta-pill-info">Target 24+</span></div>
+                        <div class="material-item"><span><strong>Section C (40 Marks)</strong> — 2 CRQs × 20m</span><span class="conf-pill low">Target 30+</span></div>
+                    </div>
+                </div>
+                <div class="item-card" style="border-top:4px solid #f59e0b">
+                    <div class="sub-card-title mb-12">Most Important Topics</div>
+                    <div class="stack-list" style="gap:7px;font-size:13px">
+                        <div class="flex-row" style="justify-content:space-between"><strong>Consolidation (IFRS 10 &amp; 3)</strong><span>★★★★★</span></div>
+                        <div class="flex-row" style="justify-content:space-between"><strong>Single Entity Financial Statements</strong><span>★★★★★</span></div>
+                        <div class="flex-row" style="justify-content:space-between"><strong>IFRS 15 Revenue &amp; IAS 16 PPE</strong><span>★★★★★</span></div>
+                        <div class="flex-row" style="justify-content:space-between"><strong>IAS 7 Statement of Cash Flows</strong><span>★★★★★</span></div>
+                        <div class="flex-row" style="justify-content:space-between"><strong>IAS 36/38 &amp; Ratio Interpretation</strong><span>★★★★</span></div>
+                    </div>
+                </div>
+            </div>
+            <div class="practice-grid">
+                <div class="item-card" style="border-top:4px solid #3b82f6">
+                    <div class="sub-card-title mb-12">Daily Study Plan &amp; Time Rule (1.8m / mark)</div>
+                    <div class="flex-row" style="gap:8px;margin-bottom:12px">
+                        <span class="isa-chip">Sec A: max 54m</span>
+                        <span class="isa-chip">Sec B: max 54m</span>
+                        <span class="isa-chip">Sec C: max 72m</span>
+                    </div>
+                    <ul style="padding-left:18px;font-size:13px;line-height:1.65">
+                        <li><strong>2h</strong> Learn &amp; understand standards</li>
+                        <li><strong>2h</strong> Topic-wise kit practice</li>
+                        <li><strong>1h</strong> Timed exam kit drills</li>
+                        <li><strong>1h</strong> Short notes, formula sheet &amp; error review</li>
+                    </ul>
+                </div>
+                <div class="item-card" style="border-top:4px solid #3b82f6;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:12px">
+                    <strong style="font-size:16px">Official FR Formula Book PDF</strong>
+                    <p class="muted-text">Download the printable 19-Standard Formula Chart PDF.</p>
+                    <a href="${esc(CATALOG.fr.formulaBookUrl)}" target="_blank" rel="noopener noreferrer" class="btn-primary">Download Formula Book ↗</a>
+                </div>
+            </div>
+            <div class="practice-grid">
+                <div class="item-card" style="border-left:4px solid #10b981">
+                    <div class="sub-card-title mb-12" style="color:var(--conf-high)">Exam Day Tips</div>
+                    <ul style="padding-left:18px;font-size:13px;line-height:1.65">
+                        <li>Read requirements carefully before diving into exhibits.</li>
+                        <li>Show all workings clearly in Section C for partial marks.</li>
+                        <li>Use exact IFRS titles and never leave an OTQ blank.</li>
+                    </ul>
+                </div>
+                <div class="item-card" style="border-left:4px solid #d92d20">
+                    <div class="sub-card-title mb-12" style="color:var(--conf-low)">Common Mistakes to Avoid</div>
+                    <ul style="padding-left:18px;font-size:13px;line-height:1.65">
+                        <li>Skipping conceptual framework or presentation rules.</li>
+                        <li>Delaying timed Section C practice until the last week.</li>
+                        <li>Not reviewing recurring calculation errors.</li>
+                    </ul>
+                </div>
+            </div>`;
+        } else if (chartActiveTab === 2) {
+            body = `<div class="formula-grid">
+                ${[
+                    ['A. Context & Purpose', 'Regulatory & Conceptual Framework, qualitative characteristics, ethics.'],
+                    ['B. Preparing Statements', 'SFP, SPLOCI, Statement of Changes in Equity, Statement of Cash Flows.'],
+                    ['C. Recognition & Measurement', 'PPE, Intangibles, Impairment, Revenue (IFRS 15), Inventory (IAS 2).'],
+                    ['D. Disclosures', 'Financial Instruments (IFRS 9), IAS 10 Events, IAS 37 Provisions.'],
+                    ['E. Accounting Techniques', 'Leases (IFRS 16), Consolidation (IFRS 3, 10 & IAS 28), Foreign Currency.'],
+                    ['F. Analysis & Interpretation', 'Profitability, liquidity, efficiency & gearing ratios, group interpretation.']
+                ].map(([t, d]) => `<div class="formula-card"><div class="formula-card-title">${esc(t)}</div><p class="muted-text">${esc(d)}</p></div>`).join('')}
+            </div>`;
+        } else {
+            body = `<div class="formula-grid">${(window.FR_FORMULAS || []).map((f) => `<div class="formula-card ${f.fullWidth ? 'full' : ''}" style="border-top-color:${esc(f.color)}">
+                <div class="formula-card-title">${esc(f.title)}</div>
+                <div class="${f.fullWidth ? 'formula-grid' : ''}" style="${f.fullWidth ? 'gap:8px' : ''}">
+                    ${f.items.map(([lbl, val]) => `<div class="formula-item" style="border-left-color:${esc(f.color)}"><span class="formula-item-label">${esc(lbl)}</span><div class="formula-item-val">${esc(val)}</div></div>`).join('')}
+                </div>
+                ${f.footnote ? `<p class="muted-text mt-10">${esc(f.footnote)}</p>` : ''}
+            </div>`).join('')}</div>`;
+        }
+
+        container.innerHTML = tabs + body;
+        container.querySelectorAll('[data-ct]').forEach((b) => b.addEventListener('click', () => {
+            chartActiveTab = Number(b.getAttribute('data-ct'));
+            renderExamChartView();
+        }));
+    }
+
+    // ----------------------------------------------------------------------
+    // Profile & Study History View (imported from acca-mock-portal)
+    // ----------------------------------------------------------------------
+    function updateProfileStats() {
+        const hrs = Math.floor(totalStudyMinutes / 60);
+        const mins = totalStudyMinutes % 60;
+        const formatted = `${hrs}h ${mins}m`;
+        const profEl = document.getElementById('profStatTime');
+        const homeEl = document.getElementById('homeStatTime');
+        if (profEl) profEl.textContent = formatted;
+        if (homeEl) homeEl.textContent = formatted;
+    }
+
+    function openReleaseNotesModal() {
+        const info = window.APP_RELEASE_INFO || { version: '2.0.0', build: '2026.12.23', releaseDate: '23 Dec 2026', releases: [] };
+        const hdr = document.getElementById('rnHeaderVersion');
+        const meta = document.getElementById('rnFooterMeta');
+        const body = document.getElementById('releaseNotesBody');
+        if (hdr) hdr.textContent = `v${info.version}`;
+        if (meta) meta.textContent = `Version ${info.version} (Build ${info.build}) • Released ${info.releaseDate}`;
+        if (body) {
+            body.innerHTML = (info.releases || []).map((r, idx) => `
+                <article class="release-entry ${idx === 0 ? 'current' : ''}">
+                    <div class="release-entry-head">
+                        <div class="flex-row" style="gap:8px">
+                            <span class="version-pill ${idx === 0 ? 'current' : ''}">v${esc(r.version)}</span>
+                            <strong style="font-size:13.5px">${esc(r.title)}</strong>
+                        </div>
+                        <span class="muted-text" style="font-size:11.5px">${esc(r.date)} • Build ${esc(r.build)}</span>
+                    </div>
+                    <ul class="release-notes-list">
+                        ${(r.notes || []).map((n) => `<li>${esc(n)}</li>`).join('')}
+                    </ul>
+                </article>
+            `).join('');
+        }
+        openModal('releaseNotesModal');
+    }
+
+    async function renderProfileView() {
+        const container = document.getElementById('profileContent');
+        if (!container) return;
+        const stored = window.AppStore.getCurrentUser();
+        const name = fbUser ? (fbUser.displayName || (fbUser.email ? fbUser.email.split('@')[0] : 'ACCA Student')) : (stored?.name || 'ACCA Student');
+        const email = fbUser ? (fbUser.email || '') : (stored?.email || 'Offline Mode');
+        const initials = name.split(' ').map((n) => n[0]).join('').slice(0, 2).toUpperCase() || 'AS';
+
+        const activeCh = Object.values(CATALOG).filter((c) => isCourseActive(c.id)).flatMap((c) => c.chapters);
+        const totalBm = activeCh.filter((c) => state.chapters[c.docId]?.bookmarked).length;
+        const totalMastered = activeCh.filter((c) => state.chapters[c.docId]?.completed || state.chapters[c.docId]?.confidence === 'high').length;
+        const hrs = Math.floor(totalStudyMinutes / 60);
+        const mins = totalStudyMinutes % 60;
+
+        container.innerHTML = `
+            <div class="profile-banner">
+                <div class="profile-avatar">${esc(initials)}</div>
+                <div style="flex:1;min-width:200px">
+                    <h2 style="font-size:24px;margin-bottom:4px" id="profNameDisp">${esc(name)}</h2>
+                    <p style="opacity:.85;font-size:13.5px">${esc(email)}</p>
+                </div>
+                <button type="button" class="btn-outline" style="background:rgba(255,255,255,0.16);color:#fff;border-color:rgba(255,255,255,0.45)" id="toggleEditNameBtn">Edit Name</button>
+            </div>
+            <div class="item-card mb-16" id="editNameBox" style="display:none">
+                <div class="flex-row">
+                    <input type="text" id="profNameInput" class="field-input" style="max-width:300px" value="${esc(name)}">
+                    <button type="button" class="btn-primary" id="saveProfNameBtn">Save Changes</button>
+                </div>
+            </div>
+            <div class="stats-grid">
+                <div class="stat-card"><div class="stat-label">Total Bookmarks</div><div class="stat-value">${totalBm}</div></div>
+                <div class="stat-card"><div class="stat-label">Mastered / Completed</div><div class="stat-value high">${totalMastered}</div></div>
+                <div class="stat-card"><div class="stat-label">Total Study Time (AA)</div><div class="stat-value" id="profStatTime">${hrs}h ${mins}m</div></div>
+            </div>
+            <div class="item-card mb-16">
+                <div class="sub-card-title mb-12">Session Study History</div>
+                <div id="sessionHistoryBox" class="muted-text">Loading history...</div>
+            </div>
+            <div class="item-card">
+                <div class="sub-card-title mb-12">Settings &amp; About</div>
+                <div class="settings-list">
+                    <div class="settings-row">
+                        <div>
+                            <strong>Appearance</strong>
+                            <div class="muted-text">Switch between Light and Dark theme.</div>
+                        </div>
+                        <button type="button" class="btn-outline" id="settingsThemeBtn">${document.body.classList.contains('theme-dark') ? 'Dark Mode' : 'Light Mode'}</button>
+                    </div>
+                    <div class="settings-row">
+                        <div>
+                            <div class="flex-row" style="gap:8px">
+                                <strong>App Version</strong>
+                                <span class="version-pill current">v${esc((window.APP_RELEASE_INFO && window.APP_RELEASE_INFO.version) || '2.0.0')}</span>
+                            </div>
+                            <div class="muted-text">Build ${esc((window.APP_RELEASE_INFO && window.APP_RELEASE_INFO.build) || '2026.12.23')} • Released ${esc((window.APP_RELEASE_INFO && window.APP_RELEASE_INFO.releaseDate) || '23 December 2026')}</div>
+                        </div>
+                        <button type="button" class="btn-outline" id="openReleaseNotesBtn">View Release Notes</button>
+                    </div>
+                    <div class="settings-row">
+                        <div>
+                            <strong style="color:var(--acca-red)">Sign Out</strong>
+                            <div class="muted-text">Log out of your account on this device.</div>
+                        </div>
+                        <button type="button" class="btn-outline" style="color:var(--acca-red);border-color:var(--acca-red)" id="profLogoutBtn">Sign Out</button>
+                    </div>
+                </div>
+            </div>
+            <div class="profile-version-footer">
+                Version ${esc((window.APP_RELEASE_INFO && window.APP_RELEASE_INFO.version) || '2.0.0')} (Build ${esc((window.APP_RELEASE_INFO && window.APP_RELEASE_INFO.build) || '2026.12.23')}) •
+                <button type="button" class="text-link-btn" style="color:var(--acca-red)" id="footerReleaseNotesBtn">Release Notes</button>
+            </div>`;
+
+        document.getElementById('settingsThemeBtn').addEventListener('click', () => {
+            const next = document.body.classList.contains('theme-dark') ? 'light' : 'dark';
+            window.AppStore.setTheme(next);
+            document.getElementById('themeToggleLabel').textContent = next === 'dark' ? 'Dark' : 'Light';
+            document.getElementById('settingsThemeBtn').textContent = next === 'dark' ? 'Dark Mode' : 'Light Mode';
+        });
+        document.getElementById('openReleaseNotesBtn').addEventListener('click', openReleaseNotesModal);
+        document.getElementById('footerReleaseNotesBtn').addEventListener('click', openReleaseNotesModal);
+
+        document.getElementById('toggleEditNameBtn').addEventListener('click', () => {
+            const box = document.getElementById('editNameBox');
+            box.style.display = box.style.display === 'none' ? 'block' : 'none';
+        });
+        document.getElementById('saveProfNameBtn').addEventListener('click', async () => {
+            const newName = document.getElementById('profNameInput').value.trim();
+            if (!newName) return;
+            if (fbUser && db) {
+                try {
+                    await fbUser.updateProfile({ displayName: newName });
+                    await db.collection('users').doc(fbUser.uid).update({ displayName: newName });
+                } catch {}
+            } else {
+                const u = window.AppStore.getCurrentUser() || {};
+                window.AppStore.setCurrentUser({ ...u, name: newName });
+            }
+            applyAccountUI();
+            renderProfileView();
+            showToast('Name updated');
+        });
+        document.getElementById('profLogoutBtn').addEventListener('click', signOutUser);
+
+        const histBox = document.getElementById('sessionHistoryBox');
+        if (!fbUser || !db) {
+            histBox.innerHTML = 'Sign in to view your synced session history.';
+            return;
+        }
+        try {
+            const snap = await db.collection('users').doc(fbUser.uid).collection('sessions').get();
+            if (snap.empty) { histBox.innerHTML = 'No study sessions recorded yet.'; return; }
+            const grouped = {};
+            let sum = 0;
+            let aaSessionCount = 0;
+            snap.forEach((doc) => {
+                const s = doc.data();
+                // Exclude legacy untagged / FR sessions so old FR study time is never shown
+                if (s.course !== 'aa') return;
+                aaSessionCount++;
+                sum += s.durationMinutes || 0;
+                const d = s.date || 'Unknown';
+                if (!grouped[d]) grouped[d] = { mins: 0, count: 0 };
+                grouped[d].mins += s.durationMinutes || 0;
+                grouped[d].count++;
+            });
+            totalStudyMinutes = sum;
+            updateProfileStats();
+            if (aaSessionCount === 0) {
+                histBox.innerHTML = 'No AA study sessions recorded yet.';
+                return;
+            }
+            const rows = Object.entries(grouped).sort((a, b) => b[0].localeCompare(a[0]));
+            histBox.innerHTML = `<div style="overflow-x:auto"><table class="data-table">
+                <thead><tr><th>Date</th><th>Duration</th><th>Sessions</th></tr></thead>
+                <tbody>${rows.map(([date, g]) => `<tr><td>${esc(date)}</td><td><strong style="color:var(--acca-red)">${Math.floor(g.mins / 60)}h ${g.mins % 60}m</strong></td><td>${g.count}</td></tr>`).join('')}</tbody>
+            </table></div>`;
+        } catch {
+            histBox.innerHTML = 'Unable to load session history right now.';
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Global Search View
+    // ----------------------------------------------------------------------
+    function renderSearchResults(query) {
+        const container = document.getElementById('searchResults');
+        if (!container) return;
+        const q = (query || '').trim().toLowerCase();
+        if (!q) {
+            container.innerHTML = `<div class="empty-placeholder" style="padding:36px">Search across AA, FR &amp; CSEB chapters, ISA/IFRS tags, notes, highlights, links, flashcards, and glossary.</div>`;
+            return;
+        }
+        const results = [];
+        Object.values(CATALOG).filter((c) => isCourseActive(c.id)).forEach((c) => {
+            c.chapters.forEach((ch) => {
+                const cs = state.chapters[ch.docId] || {};
+                const rich = getChapterContent(ch.docId).notesHtml.replace(/<[^>]*>/g, '');
+                if (`${ch.title} ${ch.summary} ${(ch.isas || []).join(' ')} ${cs.note || ''} ${rich}`.toLowerCase().includes(q)) {
+                    results.push({ type: `${c.code} Chapter`, title: ch.title, snippet: ch.summary, action: () => { switchCourse(c.id); jumpToChapter(ch.docId); } });
+                }
+                getCombinedLinks(ch.docId).forEach((l) => {
+                    if (`${l.title} ${l.url}`.toLowerCase().includes(q)) {
+                        results.push({ type: `${c.code} Link`, title: l.title, snippet: l.url, href: safeUrl(l.url) });
+                    }
+                });
+            });
+        });
+        state.highlights.forEach((h) => {
+            if (h.text.toLowerCase().includes(q)) {
+                const ch = chapterById(h.chapterId);
+                results.push({ type: 'Highlight', title: ch ? ch.title : 'Highlight', snippet: h.text, action: () => { if (ch) switchCourse(ch.courseId); switchView('chapters'); switchChapterTab('highlights'); } });
+            }
+        });
+        getAllFlashcards().forEach((fc) => {
+            if (`${fc.front} ${fc.back}`.toLowerCase().includes(q)) {
+                results.push({ type: 'AA Flashcard', title: fc.front, snippet: fc.back, action: () => { switchCourse('aa'); fcFilter = fc.chapterId; fcIndex = 0; fcFlipped = false; fcDeckOrder = null; switchView('flashcards'); } });
+            }
+        });
+        getAllQuizQuestions().forEach((qz) => {
+            if (`${qz.question} ${qz.explanation || ''}`.toLowerCase().includes(q)) {
+                results.push({ type: 'AA Quiz', title: qz.question, snippet: qz.explanation || 'Section A practice question', action: () => { switchCourse('aa'); quizFilter = qz.chapterId; quizIndex = 0; quizShowSummary = false; switchView('quizzes'); } });
+            }
+        });
+        GLOSSARY.forEach((g) => {
+            if (`${g.term} ${g.def}`.toLowerCase().includes(q)) {
+                results.push({ type: 'AA Glossary', title: g.term, snippet: g.def, action: () => { switchCourse('aa'); jumpToChapter('aa_glossary'); } });
+            }
+        });
+        if (!results.length) {
+            container.innerHTML = `<div class="empty-placeholder" style="padding:36px">No results for "<strong>${esc(query)}</strong>".</div>`;
+            return;
+        }
+        container.innerHTML = `<div class="muted-text mb-12">${results.length} result(s)</div><div class="stack-list">${results.slice(0, 60).map((r, i) =>
+            r.href
+                ? `<a class="item-card" href="${esc(r.href)}" target="_blank" rel="noopener noreferrer" style="display:block;text-decoration:none"><div class="flex-row" style="margin-bottom:4px"><span class="area-pill">${esc(r.type)}</span><strong style="color:var(--text-primary)">${esc(r.title)}</strong></div><div class="muted-text">${esc(r.snippet)}</div></a>`
+                : `<button type="button" class="item-card" data-sr="${i}" style="text-align:left;width:100%"><div class="flex-row" style="margin-bottom:4px"><span class="area-pill">${esc(r.type)}</span><strong style="color:var(--text-primary)">${esc(r.title)}</strong></div><div class="muted-text">${esc(r.snippet)}</div></button>`
+        ).join('')}</div>`;
+        container.querySelectorAll('[data-sr]').forEach((b) => b.addEventListener('click', () => results[Number(b.getAttribute('data-sr'))]?.action?.()));
+    }
+
+    // ----------------------------------------------------------------------
+    // Navigation, Modals, Dropdowns & Sign Out
+    // ----------------------------------------------------------------------
+    function closeAllDropdowns() {
+        document.querySelectorAll('.dropdown-panel.open').forEach((p) => p.classList.remove('open'));
+        ['courseSwitcherBtn', 'toolsBtn', 'notifBtn', 'syncBtn', 'accountBtn'].forEach((id) => {
+            document.getElementById(id)?.setAttribute('aria-expanded', 'false');
+        });
+    }
+
+    function updateToolsStatus() {
+        const calcOpen = document.getElementById('calculatorWidget')?.classList.contains('open');
+        const scratchOpen = document.getElementById('scratchpadWidget')?.classList.contains('open');
+        const cEl = document.getElementById('toolCalcStatus');
+        const sEl = document.getElementById('toolScratchStatus');
+        if (cEl) { cEl.textContent = calcOpen ? 'Open' : 'Off'; cEl.classList.toggle('on', Boolean(calcOpen)); }
+        if (sEl) { sEl.textContent = scratchOpen ? 'Open' : 'Off'; sEl.classList.toggle('on', Boolean(scratchOpen)); }
+    }
+
+    function setupDropdown(btnId, panelId) {
+        const btn = document.getElementById(btnId);
+        const panel = document.getElementById(panelId);
+        if (!btn || !panel) return;
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const willOpen = !panel.classList.contains('open');
+            closeAllDropdowns();
+            panel.classList.toggle('open', willOpen);
+            btn.setAttribute('aria-expanded', String(willOpen));
+        });
+    }
+
+    function renderActiveView() {
+        const id = document.querySelector('.view-panel.active')?.id || 'view-chapters';
+        if (id === 'view-mylearning') renderMyLearning();
+        if (id === 'view-chapters') switchChapterTab(document.querySelector('.tab-btn[data-tab].active')?.getAttribute('data-tab') || 'toc');
+        if (id === 'view-flashcards') renderFlashcardsView();
+        if (id === 'view-quizzes') renderQuizzesView();
+        if (id === 'view-practice') renderPracticeView();
+        if (id === 'view-tracker') renderTrackerView();
+        if (id === 'view-planner') renderPlannerView();
+        if (id === 'view-examchart') renderExamChartView();
+        if (id === 'view-profile') renderProfileView();
+        if (id === 'view-search') renderSearchResults(document.getElementById('globalSearchInput')?.value || '');
+    }
+
+    function switchView(viewName, updateHash = true) {
+        const valid = ['mylearning', 'chapters', 'flashcards', 'quizzes', 'practice', 'tracker', 'planner', 'examchart', 'profile', 'search'];
+        const target = valid.includes(viewName) ? viewName : 'mylearning';
+        document.body.classList.toggle('on-home', target === 'mylearning');
+        document.querySelectorAll('.rail-item').forEach((b) => b.classList.toggle('active', b.getAttribute('data-view') === target));
+        document.querySelectorAll('.view-panel').forEach((p) => p.classList.toggle('active', p.id === `view-${target}`));
+        document.getElementById('hubRail').classList.remove('mobile-open');
+        if (updateHash) {
+            const hashVal = target === 'mylearning' ? '#home' : `#${target}`;
+            if (window.location.hash !== hashVal) history.replaceState(null, '', hashVal);
+        }
+        renderActiveView();
+    }
+
+    function switchChapterTab(tabName) {
+        document.querySelectorAll('.tab-btn[data-tab]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-tab') === tabName));
+        document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === `tab-${tabName}`));
+        if (tabName === 'toc') renderToc();
+        if (tabName === 'confidence') renderConfidenceTab();
+        if (tabName === 'notes') renderNotesTab();
+        if (tabName === 'bookmarks') renderBookmarksTab();
+        if (tabName === 'highlights') renderHighlightsTab();
+    }
+
+    function jumpToChapter(docId) {
+        switchView('chapters');
+        const sel = document.getElementById('tocFilter');
+        if (sel) sel.value = 'all';
+        expandedSet.add(docId);
+        switchChapterTab('toc');
+        setTimeout(() => document.getElementById(`row-${docId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 60);
+    }
+
+    function openModal(id) { document.getElementById(id)?.classList.add('open'); }
+    function closeModal(id) { document.getElementById(id)?.classList.remove('open'); }
+
+    async function signOutUser() {
+        try {
+            if (fbUser && db && currentSessionId) {
+                await db.collection('users').doc(fbUser.uid).collection('sessions').doc(currentSessionId).update({
+                    logoutTime: firebase.firestore.FieldValue.serverTimestamp()
+                }).catch(() => {});
+            }
+            stopStudyTimer();
+            if (auth && fbUser) await auth.signOut();
+        } catch {}
+        window.AppStore.setCurrentUser(null);
+        window.location.href = 'index.html';
+    }
+
+    // ----------------------------------------------------------------------
+    // Boot
+    // ----------------------------------------------------------------------
+    document.addEventListener('DOMContentLoaded', () => {
+        window.AppStore.setTheme(window.AppStore.getTheme());
+        document.getElementById('themeToggleLabel').textContent = document.body.classList.contains('theme-dark') ? 'Dark' : 'Light';
+
+        applyAccountUI();
+        updateCourseHeader();
+        setInterval(updateCountdown, 60000);
+
+        // Route initial view from URL hash, defaulting to Homepage (#home / view-mylearning)
+        const initialHash = (window.location.hash || '').replace('#', '').toLowerCase();
+        const initialView = initialHash === '' || initialHash === 'home' ? 'mylearning' : initialHash;
+        switchView(initialView, false);
+
+        window.addEventListener('hashchange', () => {
+            const h = (window.location.hash || '').replace('#', '').toLowerCase();
+            switchView(h === '' || h === 'home' ? 'mylearning' : h, false);
+        });
+
+        // Populate AA modal selects
+        const aaOpts = CATALOG.aa.chapters.map((c) => `<option value="${esc(c.id)}">${esc(c.title)}</option>`).join('');
+        document.getElementById('fcChapterSelect').innerHTML = aaOpts;
+        document.getElementById('qzChapterSelect').innerHTML = aaOpts;
+
+        // Observe Firebase Auth state
+        if (auth) {
+            auth.onAuthStateChanged((user) => {
+                fbUser = user || null;
+                if (fbUser) {
+                    if (!currentSessionId && db) {
+                        currentSessionId = Date.now().toString();
+                        db.collection('users').doc(fbUser.uid).collection('sessions').doc(currentSessionId).set({
+                            sessionId: currentSessionId,
+                            course: currentCourse,
+                            loginTime: firebase.firestore.FieldValue.serverTimestamp(),
+                            logoutTime: null,
+                            durationMinutes: 0,
+                            date: new Date().toLocaleDateString('en-CA')
+                        }, { merge: true }).catch(() => {});
+                    }
+                    applyAccountUI();
+                    loadCloudCourseContent();
+                    loadCloudProgress();
+                    startStudyTimer();
+                } else {
+                    stopStudyTimer();
+                    applyAccountUI();
+                }
+            });
+        }
+
+        // Rail toggle
+        document.getElementById('menuToggleBtn').addEventListener('click', () => {
+            const rail = document.getElementById('hubRail');
+            if (window.innerWidth <= 720) rail.classList.toggle('mobile-open');
+            else rail.classList.toggle('expanded');
+        });
+
+        // Dropdowns (including unified Tools menu)
+        setupDropdown('courseSwitcherBtn', 'courseSwitcherPanel');
+        setupDropdown('toolsBtn', 'toolsPanel');
+        setupDropdown('notifBtn', 'notifPanel');
+        setupDropdown('syncBtn', 'syncPanel');
+        setupDropdown('accountBtn', 'accountPanel');
+        document.addEventListener('click', closeAllDropdowns);
+        document.querySelectorAll('.dropdown-panel').forEach((p) => p.addEventListener('click', (e) => e.stopPropagation()));
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                closeAllDropdowns();
+                document.querySelectorAll('.modal-backdrop.open').forEach((m) => m.classList.remove('open'));
+            }
+        });
+
+        document.querySelectorAll('[data-switch-course]').forEach((b) => b.addEventListener('click', () => {
+            closeAllDropdowns();
+            switchCourse(b.getAttribute('data-switch-course'));
+        }));
+        document.getElementById('openMyLearningFromMenu').addEventListener('click', () => { closeAllDropdowns(); switchView('mylearning'); });
+        document.getElementById('openProfileBtn').addEventListener('click', () => { closeAllDropdowns(); switchView('profile'); });
+        document.getElementById('openReleaseNotesMenuBtn').addEventListener('click', () => { closeAllDropdowns(); openReleaseNotesModal(); });
+        document.getElementById('themeToggleBtn').addEventListener('click', () => {
+            const next = document.body.classList.contains('theme-dark') ? 'light' : 'dark';
+            window.AppStore.setTheme(next);
+            document.getElementById('themeToggleLabel').textContent = next === 'dark' ? 'Dark' : 'Light';
+        });
+        document.getElementById('logoutBtn').addEventListener('click', signOutUser);
+
+        // Rail navigation
+        document.querySelectorAll('.rail-item[data-view]').forEach((b) => b.addEventListener('click', () => switchView(b.getAttribute('data-view'))));
+        // Chapter tabs
+        document.querySelectorAll('.tab-btn[data-tab]').forEach((b) => b.addEventListener('click', () => switchChapterTab(b.getAttribute('data-tab'))));
+
+        // Filter & expand/collapse
+        document.getElementById('tocFilter').addEventListener('change', renderToc);
+        document.getElementById('expandAllBtn').addEventListener('click', () => {
+            getFilteredChapters().forEach((c) => {
+                expandedSet.add(c.docId);
+                const row = document.getElementById(`row-${c.docId}`);
+                if (row) {
+                    row.classList.add('open');
+                    row.querySelector('[data-toggle-ch]')?.setAttribute('aria-expanded', 'true');
+                }
+            });
+        });
+        document.getElementById('collapseAllBtn').addEventListener('click', () => {
+            expandedSet.clear();
+            document.querySelectorAll('#tocList .chapter-row.open').forEach((row) => {
+                row.classList.remove('open');
+                row.querySelector('[data-toggle-ch]')?.setAttribute('aria-expanded', 'false');
+            });
+        });
+
+        // Lazy notifications render & debounced global search
+        document.getElementById('notifBtn').addEventListener('click', renderNotifications);
+        document.getElementById('globalSearchInput').addEventListener('input', debounce((e) => renderSearchResults(e.target.value), 120));
+        window.addEventListener('beforeunload', flushPersist);
+
+        // Unified Tools Menu → Calculator & Scratchpad widgets
+        document.getElementById('toolsBtn').addEventListener('click', updateToolsStatus);
+        document.getElementById('toolCalcItem').addEventListener('click', () => {
+            const w = document.getElementById('calculatorWidget');
+            w.classList.toggle('open');
+            if (w.classList.contains('open')) { bringWidgetToFront(w); clampWidget(w); }
+            updateToolsStatus();
+            closeAllDropdowns();
+        });
+        document.getElementById('toolScratchItem').addEventListener('click', () => {
+            const w = document.getElementById('scratchpadWidget');
+            w.classList.toggle('open');
+            if (w.classList.contains('open')) { bringWidgetToFront(w); clampWidget(w); }
+            updateToolsStatus();
+            closeAllDropdowns();
+        });
+        document.getElementById('toolOpenBothBtn').addEventListener('click', () => {
+            const c = document.getElementById('calculatorWidget');
+            const s = document.getElementById('scratchpadWidget');
+            c.classList.add('open');
+            s.classList.add('open');
+            clampWidget(c);
+            clampWidget(s);
+            updateToolsStatus();
+            closeAllDropdowns();
+        });
+        document.getElementById('toolCloseAllBtn').addEventListener('click', () => {
+            document.getElementById('calculatorWidget').classList.remove('open');
+            document.getElementById('scratchpadWidget').classList.remove('open');
+            updateToolsStatus();
+            closeAllDropdowns();
+        });
+
+        // Draggable Floating Widgets (Calculator & Scratchpad)
+        let topWidgetZ = 82;
+        function bringWidgetToFront(el) {
+            // Keep below topbar/dropdowns (z-index: 95) and modals (120)
+            if (topWidgetZ >= 89) {
+                document.querySelectorAll('.floating-widget').forEach((w) => { w.style.zIndex = '80'; });
+                topWidgetZ = 81;
+            }
+            el.style.zIndex = String(++topWidgetZ);
+        }
+
+        function getTopbarOffset() {
+            return (document.querySelector('.hub-topbar')?.offsetHeight || 58) + 4;
+        }
+
+        function clampWidget(el, desiredLeft, desiredTop) {
+            if (!el || !el.classList.contains('open')) return;
+            const hasInline = el.style.left !== '' && el.style.top !== '';
+            if (desiredLeft === undefined && !hasInline) return;
+            const rect = el.getBoundingClientRect();
+            const minLeft = 4;
+            const minTop = getTopbarOffset();
+            const maxLeft = Math.max(minLeft, window.innerWidth - rect.width - 4);
+            const maxTop = Math.max(minTop, window.innerHeight - 44);
+            const nextLeft = Math.min(Math.max(desiredLeft !== undefined ? desiredLeft : rect.left, minLeft), maxLeft);
+            const nextTop = Math.min(Math.max(desiredTop !== undefined ? desiredTop : rect.top, minTop), maxTop);
+            el.style.left = `${Math.round(nextLeft)}px`;
+            el.style.top = `${Math.round(nextTop)}px`;
+            el.style.right = 'auto';
+            el.style.bottom = 'auto';
+            return { left: Math.round(nextLeft), top: Math.round(nextTop) };
+        }
+
+        function makeWidgetDraggable(el, storageKey) {
+            if (!el) return;
+            const handle = el.querySelector('.widget-header');
+            if (!handle) return;
+
+            // Restore saved position if valid
+            try {
+                const raw = localStorage.getItem(storageKey);
+                if (raw) {
+                    const pos = JSON.parse(raw);
+                    if (Number.isFinite(pos.left) && Number.isFinite(pos.top)) {
+                        el.style.left = `${pos.left}px`;
+                        el.style.top = `${pos.top}px`;
+                        el.style.right = 'auto';
+                        el.style.bottom = 'auto';
+                    }
+                }
+            } catch {}
+
+            el.addEventListener('pointerdown', () => bringWidgetToFront(el));
+
+            let dragging = false;
+            let pointerId = null;
+            let offsetX = 0;
+            let offsetY = 0;
+
+            handle.addEventListener('pointerdown', (e) => {
+                if (e.button !== 0 || e.target.closest('button')) return;
+                dragging = true;
+                pointerId = e.pointerId;
+                bringWidgetToFront(el);
+                const rect = el.getBoundingClientRect();
+                offsetX = e.clientX - rect.left;
+                offsetY = e.clientY - rect.top;
+                el.style.left = `${Math.round(rect.left)}px`;
+                el.style.top = `${Math.round(rect.top)}px`;
+                el.style.right = 'auto';
+                el.style.bottom = 'auto';
+                el.classList.add('dragging');
+                handle.setPointerCapture?.(pointerId);
+                e.preventDefault();
+            });
+
+            handle.addEventListener('pointermove', (e) => {
+                if (!dragging || e.pointerId !== pointerId) return;
+                clampWidget(el, e.clientX - offsetX, e.clientY - offsetY);
+            });
+
+            const stopDrag = (e) => {
+                if (!dragging || (e.pointerId !== undefined && e.pointerId !== pointerId)) return;
+                dragging = false;
+                el.classList.remove('dragging');
+                handle.releasePointerCapture?.(pointerId);
+                pointerId = null;
+                const pos = clampWidget(el);
+                if (pos) {
+                    try { localStorage.setItem(storageKey, JSON.stringify(pos)); } catch {}
+                }
+            };
+
+            handle.addEventListener('pointerup', stopDrag);
+            handle.addEventListener('pointercancel', stopDrag);
+            // Double-click header resets widget back to default dock position
+            handle.addEventListener('dblclick', (e) => {
+                if (e.target.closest('button')) return;
+                el.style.left = '';
+                el.style.top = '';
+                el.style.right = '';
+                el.style.bottom = '';
+                try { localStorage.removeItem(storageKey); } catch {}
+                showToast('Widget position reset');
+            });
+        }
+
+        const calcEl = document.getElementById('calculatorWidget');
+        const scratchEl = document.getElementById('scratchpadWidget');
+        makeWidgetDraggable(calcEl, 'acca_calc_pos_v1');
+        makeWidgetDraggable(scratchEl, 'acca_scratch_pos_v1');
+        window.addEventListener('resize', () => {
+            clampWidget(calcEl);
+            clampWidget(scratchEl);
+        });
+
+        document.getElementById('closeCalcBtn').addEventListener('click', () => {
+            document.getElementById('calculatorWidget').classList.remove('open');
+            updateToolsStatus();
+        });
+        const calcDisp = document.getElementById('calcDisplay');
+        document.querySelectorAll('[data-calc]').forEach((b) => b.addEventListener('click', () => {
+            const k = b.getAttribute('data-calc');
+            if (k === 'C') calcDisp.value = '';
+            else if (k === '=') {
+                try { calcDisp.value = String(evaluateExpression(calcDisp.value)); } catch { calcDisp.value = 'Error'; }
+            } else {
+                if (calcDisp.value === 'Error') calcDisp.value = '';
+                calcDisp.value += k;
+            }
+        }));
+
+        // Scratchpad widget (same localStorage key as acca-mock-portal)
+        const scratchBox = document.getElementById('scratchpadTextarea');
+        scratchBox.value = localStorage.getItem(window.AppStore.KEYS.SCRATCHPAD) || '';
+        scratchBox.addEventListener('input', () => localStorage.setItem(window.AppStore.KEYS.SCRATCHPAD, scratchBox.value));
+        document.getElementById('closeScratchBtn').addEventListener('click', () => {
+            document.getElementById('scratchpadWidget').classList.remove('open');
+            updateToolsStatus();
+        });
+        document.getElementById('clearScratchBtn').addEventListener('click', () => {
+            scratchBox.value = '';
+            localStorage.removeItem(window.AppStore.KEYS.SCRATCHPAD);
+        });
+        updateToolsStatus();
+
+        // Rich Notes Modal Clear button
+        document.getElementById('clearRichNoteBtn').addEventListener('click', () => {
+            if (quill && quill.root) quill.root.innerHTML = '';
+            document.getElementById('notesModalCustomTitle').value = '';
+            showToast('Rich note cleared — click Save Changes to apply');
+        });
+
+        // Rich Notes Modal events
+        document.getElementById('addModalLinkBtn').addEventListener('click', () => {
+            const title = document.getElementById('modalLinkTitle').value.trim();
+            const url = safeUrl(document.getElementById('modalLinkUrl').value);
+            if (!title || !url) { showToast('Provide a valid link title and URL.'); return; }
+            if (editingLinkIdx !== -1) {
+                editingLinks[editingLinkIdx] = { title, url };
+                editingLinkIdx = -1;
+                document.getElementById('addModalLinkBtn').textContent = 'Add Link';
+            } else {
+                editingLinks.push({ title, url });
+            }
+            document.getElementById('modalLinkTitle').value = '';
+            document.getElementById('modalLinkUrl').value = '';
+            renderModalLinksList();
+        });
+        document.getElementById('saveNotesModalBtn').addEventListener('click', saveNotesModal);
+
+        // Modals close
+        document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => closeModal(b.getAttribute('data-close'))));
+        document.querySelectorAll('.modal-backdrop').forEach((bg) => bg.addEventListener('click', (e) => { if (e.target === bg) bg.classList.remove('open'); }));
+
+        // Exam Date modal
+        document.getElementById('examDateBtn').addEventListener('click', () => {
+            document.getElementById('examDateModalTitle').textContent = `Set ${course().code} Exam Date`;
+            document.getElementById('examDateInput').value = state.examDates[currentCourse] || course().defaultExamDate;
+            openModal('examDateModal');
+        });
+        document.querySelectorAll('[data-preset]').forEach((b) => b.addEventListener('click', () => {
+            document.getElementById('examDateInput').value = b.getAttribute('data-preset');
+        }));
+        document.getElementById('saveExamDateBtn').addEventListener('click', () => {
+            const val = document.getElementById('examDateInput').value;
+            if (!val) return;
+            state.examDates[currentCourse] = val;
+            persist();
+            updateCountdown();
+            renderBanner();
+            if (document.getElementById('view-mylearning').classList.contains('active')) renderMyLearning();
+            closeModal('examDateModal');
+            showToast(`${course().code} exam date updated`);
+        });
+
+        // New Flashcard & Quiz Question
+        document.getElementById('openNewFlashcardBtn').addEventListener('click', () => openModal('newFlashcardModal'));
+        document.getElementById('newFlashcardForm').addEventListener('submit', (e) => {
+            e.preventDefault();
+            state.customFlashcards.unshift({
+                id: uid('fc'),
+                chapterId: document.getElementById('fcChapterSelect').value,
+                front: document.getElementById('fcFrontInput').value.trim(),
+                back: document.getElementById('fcBackInput').value.trim()
+            });
+            fcDeckOrder = null; fcIndex = 0; fcFlipped = false; persist();
+            e.target.reset(); closeModal('newFlashcardModal'); renderFlashcardsView(); showToast('Flashcard added');
+        });
+        document.getElementById('openNewQuizBtn').addEventListener('click', () => openModal('newQuizModal'));
+        document.getElementById('newQuizForm').addEventListener('submit', (e) => {
+            e.preventDefault();
+            state.customQuiz.push({
+                id: uid('q'),
+                chapterId: document.getElementById('qzChapterSelect').value,
+                question: document.getElementById('qzPromptInput').value.trim(),
+                options: [0, 1, 2, 3].map((i) => document.getElementById(`qzOpt${i}`).value.trim()),
+                correct: Number(e.target.querySelector('input[name="qzCorrect"]:checked').value),
+                explanation: document.getElementById('qzExplainInput').value.trim()
+            });
+            persist(); e.target.reset(); closeModal('newQuizModal'); renderQuizzesView(); showToast('Question added');
+        });
+
+        // Export / Import Backup
+        document.getElementById('exportDataBtn').addEventListener('click', () => {
+            const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = `acca-study-hub-backup-${new Date().toISOString().slice(0, 10)}.json`;
+            a.click();
+            URL.revokeObjectURL(a.href);
+            showToast('Backup exported');
+        });
+        document.getElementById('importDataInput').addEventListener('change', (e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+                try {
+                    const parsed = JSON.parse(String(reader.result));
+                    window.AppStore.saveState(parsed);
+                    Object.keys(localNotesCache).forEach((k) => delete localNotesCache[k]);
+                    state = loadMergedState();
+                    currentCourse = isCourseActive(currentCourse) ? currentCourse : firstActiveCourseId();
+                    updateCourseHeader();
+                    renderActiveView();
+                    showToast('Backup imported');
+                } catch {
+                    showToast('Invalid JSON backup file');
+                }
+            };
+            reader.readAsText(file);
+            e.target.value = '';
+        });
     });
-    
-    filtered.sort((a, b) => {
-      let valA, valB;
-      if (trackerSortCol === 'date') {
-        valA = a.dateStr || ''; valB = b.dateStr || '';
-      } else if (trackerSortCol === 'subject') {
-        valA = (a.subject || '').toLowerCase(); valB = (b.subject || '').toLowerCase();
-      } else if (trackerSortCol === 'chapter') {
-        valA = (a.chapter || '').toLowerCase(); valB = (b.chapter || '').toLowerCase();
-      } else if (trackerSortCol === 'source') {
-        valA = (a.source || '').toLowerCase(); valB = (b.source || '').toLowerCase();
-      } else {
-        valA = a[trackerSortCol]; valB = b[trackerSortCol];
-      }
-      
-      if (valA < valB) return trackerSortAsc ? -1 : 1;
-      if (valA > valB) return trackerSortAsc ? 1 : -1;
-      return 0;
-    });
-    
-    if (filtered.length === 0) {
-      const emptyMsg = isSpecificSearch 
-        ? "No practice sessions found for this search." 
-        : (query ? "Keep typing to search full history..." : "No practice sessions logged today.");
-      tbody.innerHTML = `<tr><td colspan="8" style="padding: 20px; text-align: center; color: var(--text-light);">${emptyMsg}</td></tr>`;
-      return;
-    }
-    
-    let html = '';
-    filtered.forEach(item => {
-      html += `<tr style="border-bottom: 1px solid var(--border-color); background: var(--bg-main);">
-        <td style="padding: 12px; font-size: 13px; color: var(--text-main);">${item.dateStr || '-'}</td>
-        <td style="padding: 12px; font-size: 13px; color: var(--text-main); font-weight: 500;">${item.subject || '-'}</td>
-        <td style="padding: 12px; font-size: 13px; color: var(--text-main);">${item.chapter || '-'}</td>
-        <td style="padding: 12px; font-size: 13px;"><span style="background: rgba(0,0,0,0.05); padding: 2px 6px; border-radius: 4px;">${item.source || '-'}</span></td>
-        <td style="padding: 12px; font-size: 13px; color: var(--text-light);">${item.section || '-'}</td>
-        <td style="padding: 12px; font-size: 13px; font-weight: 600; text-align: right; color: var(--acca-red);">${item.qty || 0}</td>
-        <td style="padding: 12px; font-size: 13px; color: var(--text-light); text-align: right;">${item.timeMins || 0}m</td>
-        <td style="padding: 12px; font-size: 13px; text-align: center;">
-          <button onclick="window.deleteTrackerEntry('${item.id}')" style="background: none; border: none; color: #DC2626; cursor: pointer; padding: 4px; border-radius: 4px;" title="Delete Entry" onmouseover="this.style.background='#FEE2E2'" onmouseout="this.style.background='none'">
-            <i data-lucide="trash-2" style="width: 16px; height: 16px;"></i>
-          </button>
-        </td>
-      </tr>`;
-    });
-    tbody.innerHTML = html;
-    if (window.lucide) window.lucide.createIcons();
-  };
-
-  window.deleteTrackerEntry = async function(id) {
-    if (!confirm("Are you sure you want to delete this study session? This cannot be undone.")) return;
-    try {
-      await db.collection('users').doc(auth.currentUser.uid).collection('studyTracker').doc(id).delete();
-      await window.loadTrackerData();
-    } catch(err) {
-      console.error(err);
-      alert('Failed to delete: ' + err.message);
-    }
-  };
-
-} catch (err) { alert('Init Crash: ' + err.stack); } });
-window.openCourseDetails = function(courseId) {
-  const modal = document.getElementById('course-details-modal');
-  const title = document.getElementById('cd-modal-title');
-  const content = document.getElementById('cd-modal-content');
-  const startBtn = document.getElementById('cd-modal-start-btn');
-  
-  if (!modal) return;
-  
-  if(courseId === 'acca') {
-    title.textContent = 'ACCA Financial Reporting (FR)';
-    content.innerHTML = `
-      <h3 style="margin-top: 0; color: #E3000F;">Overview</h3>
-      <p style="color: var(--text-light);">The Financial Reporting (FR) syllabus develops knowledge and skills in understanding and applying accounting standards and the theoretical framework in the preparation of financial statements of entities, including groups and how to analyze and interpret those financial statements.</p>
-      
-      <h3 style="color: #E3000F;">Exam Format</h3>
-      <ul style="padding-left: 20px; color: var(--text-light);">
-        <li><strong>Section A:</strong> 15 objective test questions (30 marks)</li>
-        <li><strong>Section B:</strong> 3 objective test cases with 5 questions each (30 marks)</li>
-        <li><strong>Section C:</strong> 2 constructed response questions (40 marks)</li>
-      </ul>
-      
-      <div style="background: rgba(227, 0, 15, 0.05); padding: 15px; border-left: 4px solid #E3000F; border-radius: 4px; margin-top: 20px;">
-        <div style="display: flex; gap: 20px; color: var(--text-main);">
-           <div><strong>Duration:</strong> 3 Hours</div>
-           <div><strong>Pass Mark:</strong> 50%</div>
-        </div>
-      </div>
-    `;
-    startBtn.onclick = function() {
-       modal.classList.add('hidden');
-       startStudy('acca');
-    };
-  } else if (courseId === 'cseb') {
-    title.textContent = 'Kerala Cooperative Service Examination Board (CSEB)';
-    content.innerHTML = `
-      <h3 style="margin-top: 0; color: #E3000F;">Overview</h3>
-      <p style="color: var(--text-light);">The KSCEB conducts written examinations for the recruitment of various positions within co-operative societies in Kerala, including roles such as Junior Clerk/Cashier, Secretary, Assistant Secretary, and System Administrator.</p>
-      
-      <h3 style="color: #E3000F;">Syllabus Core Areas</h3>
-      <ul style="padding-left: 20px; color: var(--text-light);">
-        <li><strong>Co-operation:</strong> Principles and practices of cooperation, Co-operative Act and Rules.</li>
-        <li><strong>Banking & Accounting:</strong> Fundamentals of banking, accounting principles, auditing.</li>
-        <li><strong>General Knowledge & English:</strong> Grammar, vocabulary, and Kerala current affairs.</li>
-        <li><strong>Mathematics & Reasoning:</strong> Numerical ability and logical reasoning skills.</li>
-      </ul>
-      
-      <div style="background: rgba(227, 0, 15, 0.05); padding: 15px; border-left: 4px solid #E3000F; border-radius: 4px; margin-top: 20px;">
-        <div style="display: flex; flex-direction: column; gap: 5px; color: var(--text-main);">
-           <div><strong>Selection Process:</strong> Written exam (objective type) + Interview</div>
-           <div><strong>Target Posts:</strong> Clerks, Cashiers, Administrators</div>
-        </div>
-      </div>
-    `;
-    startBtn.onclick = function() {
-       modal.classList.add('hidden');
-       startStudy('cseb');
-    };
-  }
-  
-  modal.classList.remove('hidden');
-  if (window.lucide) window.lucide.createIcons();
-};
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+})();

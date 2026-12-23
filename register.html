@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Create Account — ACCA Study Hub</title>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg">
+    <link rel="manifest" href="manifest.json">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="css/styles.css">
+</head>
+<body class="auth-page">
+    <header class="auth-topbar">
+        <div class="auth-topbar-brand">
+            <span class="brand-text-badge">Study Hub</span>
+            <span>ACCA Study Portal</span>
+        </div>
+        <div class="auth-topbar-course">(AA) Audit &amp; Assurance • Sep 2026 – Jun 2027</div>
+    </header>
+
+    <main class="auth-wrapper">
+        <div class="auth-shell">
+            <section class="auth-hero">
+                <div>
+                    <div class="auth-hero-top">
+                        <span class="auth-hero-pill">Sep 2026 – Jun 2027</span>
+                    </div>
+                    <h1>Create your Study Hub account</h1>
+                    <p>Start preparing for <strong>(AA) Audit and Assurance</strong> with synced progress, rich chapter notes, flashcards, practice quizzes, and your personal study tracker.</p>
+                    <ul class="auth-feature-list">
+                        <li><span class="auth-feature-dot">✓</span><span>All 31 AA chapters + Before You Start + Glossary</span></li>
+                        <li><span class="auth-feature-dot">✓</span><span>Rich notes, study links, bookmarks &amp; confidence tracking</span></li>
+                        <li><span class="auth-feature-dot">✓</span><span>Built-in Study Tracker, Calculator &amp; Scratchpad</span></li>
+                    </ul>
+                </div>
+                <div class="auth-hero-footer">
+                    <span>Already registered?</span>
+                    <a href="index.html">Back to Sign In →</a>
+                </div>
+            </section>
+
+            <section class="auth-card">
+                <h2>Create Account</h2>
+                <p class="auth-subtitle">Enter your details to get started.</p>
+
+                <div class="auth-error" id="authError" role="alert"></div>
+                <div class="auth-success" id="authSuccess" role="status"></div>
+
+                <form id="registerForm" novalidate>
+                    <div class="field-group">
+                        <label for="name">Full Name</label>
+                        <input type="text" id="name" class="field-input" placeholder="Your full name" autocomplete="name" required>
+                    </div>
+                    <div class="field-group">
+                        <label for="email">Email address</label>
+                        <input type="email" id="email" class="field-input" placeholder="you@example.com" autocomplete="email" required>
+                    </div>
+                    <div class="field-group">
+                        <label>Courses</label>
+                        <div class="course-pick-list">
+                            <label class="course-pick-card selected" for="regCourseAA">
+                                <input type="checkbox" id="regCourseAA" checked>
+                                <div class="course-pick-info">
+                                    <strong>(AA) Audit and Assurance</strong>
+                                    <span>Sep 2026 – Jun 2027 • 33 modules</span>
+                                </div>
+                                <span class="course-status-chip active">Active</span>
+                            </label>
+                            <label class="course-pick-card disabled" for="regCourseFR" aria-disabled="true" title="This course is currently inactive">
+                                <input type="checkbox" id="regCourseFR" disabled aria-disabled="true">
+                                <div class="course-pick-info">
+                                    <strong>(FR) Financial Reporting</strong>
+                                    <span>Currently unavailable</span>
+                                </div>
+                                <span class="inactive-tag">Inactive</span>
+                            </label>
+                            <label class="course-pick-card disabled" for="regCourseCSEB" aria-disabled="true" title="This course is currently inactive">
+                                <input type="checkbox" id="regCourseCSEB" disabled aria-disabled="true">
+                                <div class="course-pick-info">
+                                    <strong>CSEB Exam Portal</strong>
+                                    <span>Currently unavailable</span>
+                                </div>
+                                <span class="inactive-tag">Inactive</span>
+                            </label>
+                        </div>
+                    </div>
+                    <div class="field-group">
+                        <label for="sitting">Target AA Exam Sitting</label>
+                        <select id="sitting" class="field-select">
+                            <option value="March 2027">March 2027</option>
+                            <option value="June 2027">June 2027 (final current AA sitting)</option>
+                            <option value="September 2027">September 2027</option>
+                        </select>
+                    </div>
+                    <div class="field-group">
+                        <label for="password">Password</label>
+                        <div class="password-wrap">
+                            <input type="password" id="password" class="field-input" placeholder="At least 6 characters" autocomplete="new-password" required>
+                            <button type="button" class="password-toggle" data-target="password">Show</button>
+                        </div>
+                    </div>
+                    <div class="field-group">
+                        <label for="confirmPassword">Confirm Password</label>
+                        <div class="password-wrap">
+                            <input type="password" id="confirmPassword" class="field-input" placeholder="Re-enter password" autocomplete="new-password" required>
+                            <button type="button" class="password-toggle" data-target="confirmPassword">Show</button>
+                        </div>
+                    </div>
+                    <button type="submit" id="registerSubmitBtn" class="btn-primary btn-full">Create Account</button>
+                </form>
+
+                <p class="auth-footer">
+                    Already have an account? <a href="index.html">Sign in</a>
+                </p>
+            </section>
+        </div>
+    </main>
+
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app-check.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-auth.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-firestore.js"></script>
+    <script src="js/firebase-config.js"></script>
+    <script src="js/auth.js"></script>
+</body>
+</html>
