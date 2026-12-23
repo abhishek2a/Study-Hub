@@ -1,19 +1,19 @@
-const CACHE_NAME = 'study-hub-v52';
+const CACHE_NAME = 'study-hub-v53';
 const urlsToCache = [
   './',
   './index.html',
   './register.html',
   './dashboard.html',
-  './css/styles.css',
-  './js/firebase-config.js',
-  './js/auth.js',
-  './js/aa-data.js',
-  './js/courses-data.js',
-  './js/plannerData.js',
-  './js/app.js',
-  './assets/acca_cover.jpg',
-  './assets/cseb_cover.jpg',
-  './assets/icon.jpg',
+  './styles.css?v=53',
+  './firebase-config.js?v=53',
+  './auth.js?v=53',
+  './aa-data.js?v=53',
+  './courses-data.js?v=53',
+  './plannerData.js?v=53',
+  './app.js?v=53',
+  './acca_cover.jpg',
+  './cseb_cover.jpg',
+  './icon.jpg',
   './favicon.svg',
   './manifest.json'
 ];
